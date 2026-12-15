@@ -110,13 +110,13 @@ class VideoEngineService {
 
       if (clip.isImage) {
         final dur = clip.effectiveDurationSec.clamp(0.5, 60.0);
-        final frames = (dur * 30).round().clamp(15, 1800);
-        final vFilter = clip.kenBurns
-            ? '${cropFilter}scale=${targetW * 2}:${targetH * 2}:force_original_aspect_ratio=increase,crop=${targetW * 2}:${targetH * 2},zoompan=z=\'min(zoom+0.0008,1.12)\':x=\'iw/2-(iw/zoom/2)\':y=\'ih/2-(ih/zoom/2)\':d=$frames:s=${targetW}x${targetH}:fps=30,setsar=1'
-            : '${cropFilter}scale=$targetW:$targetH:force_original_aspect_ratio=increase,crop=$targetW:$targetH,fps=30,setsar=1';
+        // Fast hardware-friendly image-to-video segment (avoids slow 2x zoompan CPU bottleneck)
+        final vFilter =
+            '${cropFilter}scale=$targetW:$targetH:force_original_aspect_ratio=increase,crop=$targetW:$targetH,fps=30,setsar=1';
 
         final ok = await _runWithHardwareFallback([
           '-y',
+          '-framerate', '30',
           '-loop', '1',
           '-i', clip.path,
           '-f', 'lavfi',
@@ -236,6 +236,9 @@ class VideoEngineService {
     List<String>? videoPaths,
     List<TimelineClip>? timelineClips,
     String? pipVideoPath,
+    double pipX = 0.68,
+    double pipY = 0.06,
+    double pipScale = 0.28,
     String? audioPath,
     required String overlayPath,
     required BroadcastConfig config,
@@ -446,7 +449,7 @@ class VideoEngineService {
         );
         if (await bgFile.exists()) {
           bgInIdx = nextInputIdx++;
-          inputArgs.addAll(['-loop', '1', '-i', bgFile.path]);
+          inputArgs.addAll(['-framerate', '30', '-loop', '1', '-i', bgFile.path]);
         }
       } catch (e) {
         debugPrint("Could not load background image asset: $e");
@@ -484,14 +487,16 @@ class VideoEngineService {
       baseVideo = "[0:v]";
     }
 
-    // Optional PiP / Layer overlay onto baseVideo before framing
+    // Optional PiP / Layer overlay onto baseVideo before framing (exact user-adjusted position & size)
     if (pipInIdx != null) {
-      final pipW = (targetW * 0.28).round() ~/ 2 * 2;
-      final pipH = (targetH * 0.28).round() ~/ 2 * 2;
-      final pipPad = 24;
+      final clampedScale = pipScale.clamp(0.12, 0.70);
+      final pipW = (targetW * clampedScale).round() ~/ 2 * 2;
+      final pipH = (targetH * clampedScale).round() ~/ 2 * 2;
+      final cx = pipX.clamp(0.0, 0.90);
+      final cy = pipY.clamp(0.0, 0.90);
       filterChains.add(
         "[$pipInIdx:v]scale=$pipW:$pipH:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1[vpip_layer];"
-        "$baseVideo[vpip_layer]overlay=x='W-w-$pipPad':y='$pipPad':shortest=1[v_with_pip]",
+        "$baseVideo[vpip_layer]overlay=x='W*${cx.toStringAsFixed(3)}':y='H*${cy.toStringAsFixed(3)}':shortest=1[v_with_pip]",
       );
       baseVideo = "[v_with_pip]";
     }
@@ -517,9 +522,9 @@ class VideoEngineService {
         final int vidH = math.max(2, (layout.h * scaleY).round() ~/ 2 * 2);
 
         if (bgInIdx != null) {
-          filterChains.add("[$bgInIdx:v]scale=$targetW:$targetH:force_original_aspect_ratio=increase,crop=$targetW:$targetH,setsar=1[vbg]");
+          filterChains.add("[$bgInIdx:v]scale=$targetW:$targetH:force_original_aspect_ratio=increase,crop=$targetW:$targetH,fps=30,setpts=PTS-STARTPTS,setsar=1[vbg]");
         } else {
-          filterChains.add("color=c=#800101:s=${targetW}x${targetH}:d=${targetDuration.toStringAsFixed(2)}[vbg]");
+          filterChains.add("color=c=#800101:s=${targetW}x${targetH}:r=30:d=${targetDuration.toStringAsFixed(2)}[vbg]");
         }
         filterChains.add(
           "$baseVideo scale=$vidW:$vidH:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1[vpip]",
@@ -539,9 +544,9 @@ class VideoEngineService {
         final int vidH = availH.round();
 
         if (bgInIdx != null) {
-          filterChains.add("[$bgInIdx:v]scale=$targetW:$targetH:force_original_aspect_ratio=increase,crop=$targetW:$targetH,setsar=1[vbg]");
+          filterChains.add("[$bgInIdx:v]scale=$targetW:$targetH:force_original_aspect_ratio=increase,crop=$targetW:$targetH,fps=30,setpts=PTS-STARTPTS,setsar=1[vbg]");
         } else {
-          filterChains.add("color=c=#800101:s=${targetW}x${targetH}:d=${targetDuration.toStringAsFixed(2)}[vbg]");
+          filterChains.add("color=c=#800101:s=${targetW}x${targetH}:r=30:d=${targetDuration.toStringAsFixed(2)}[vbg]");
         }
         filterChains.add(
           "$baseVideo scale=$vidW:$vidH:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1[vpip]",

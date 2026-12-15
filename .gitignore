@@ -60,3 +60,6 @@ yarn-debug.log*
 yarn-error.log*
 logs/
 *.log
+
+# Local Flutter runner
+mobile_app/clean_local/
