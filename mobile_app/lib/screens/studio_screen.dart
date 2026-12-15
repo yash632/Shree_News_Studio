@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
@@ -10,11 +11,13 @@ import 'package:path_provider/path_provider.dart';
 import 'package:open_file/open_file.dart';
 import 'package:video_player/video_player.dart';
 import '../models/broadcast_config.dart';
+import '../models/timeline_clip.dart';
 import '../services/ai_service.dart';
 import '../services/tts_service.dart';
 import '../services/video_engine_service.dart';
 import '../services/overlay_renderer_service.dart';
 import '../services/local_video_server.dart';
+import '../widgets/media_crop_dialog.dart';
 
 class StudioScreen extends StatefulWidget {
   const StudioScreen({Key? key}) : super(key: key);
@@ -51,12 +54,23 @@ class _StudioScreenState extends State<StudioScreen> {
 
   final List<TextEditingController> _sidebarControllers = [];
 
-  // Media files
+  // Media files & InShot-style Timeline
   String? _selectedVideoPath;
   String? _selectedVideoName;
   final List<String> _selectedVideoPaths = [];
   final List<String> _selectedVideoNames = [];
+  final List<TimelineClip> _timelineClips = [];
+  int _selectedClipIndex = 0;
   double _selectedVideoDuration = 0.0;
+  String? _pipLayerPath;
+  String? _pipLayerName;
+
+  // Synchronized Full Live Preview (Video/Photo Timeline + Anchor Voice)
+  bool _isLiveFullPreviewPlaying = false;
+  bool _isLoadingLiveFullPreview = false;
+  Timer? _livePreviewTimer;
+  int _livePreviewClipIdx = 0;
+  double _livePreviewElapsedSec = 0.0;
 
   // Stinger video clips (Intro & Outro)
   String? _introVideoPath;
@@ -204,6 +218,7 @@ class _StudioScreenState extends State<StudioScreen> {
     _apiKeyController.dispose();
     _finalVideoPlayerController?.dispose();
     _voicePreviewPlayer?.dispose();
+    _livePreviewTimer?.cancel();
     super.dispose();
   }
 
@@ -382,61 +397,376 @@ class _StudioScreenState extends State<StudioScreen> {
     }
   }
 
+  void _syncLegacyMediaLists() {
+    _selectedVideoPaths
+      ..clear()
+      ..addAll(_timelineClips.map((c) => c.path));
+    _selectedVideoNames
+      ..clear()
+      ..addAll(_timelineClips.map((c) => c.fileName));
+    if (_timelineClips.isNotEmpty) {
+      _selectedClipIndex = _selectedClipIndex.clamp(0, _timelineClips.length - 1);
+      _selectedVideoPath = _timelineClips.first.path;
+      _selectedVideoName = _timelineClips.first.fileName;
+      _selectedVideoDuration = _timelineClips.fold<double>(0.0, (s, c) => s + c.effectiveDurationSec);
+    } else {
+      _selectedClipIndex = 0;
+      _selectedVideoPath = null;
+      _selectedVideoName = null;
+      _selectedVideoDuration = 0.0;
+    }
+  }
+
   Future<void> _pickVideo() async {
     final result = await FilePicker.platform.pickFiles(
-      type: FileType.video,
+      type: FileType.custom,
+      allowedExtensions: ['mp4', 'mov', 'mkv', 'avi', 'webm', 'jpg', 'jpeg', 'png', 'webp'],
       allowMultiple: true,
     );
 
     if (result != null && result.files.isNotEmpty) {
       final validFiles = result.files.where((f) => f.path != null).toList();
       if (validFiles.isNotEmpty) {
-        setState(() {
-          for (final f in validFiles) {
-            if (!_selectedVideoPaths.contains(f.path!)) {
-              _selectedVideoPaths.add(f.path!);
-              _selectedVideoNames.add(f.name);
-            }
+        for (final f in validFiles) {
+          final path = f.path!;
+          final isImg = TimelineClip.isImagePath(path);
+          double dur = 4.0;
+          if (!isImg) {
+            final probed = await VideoEngineService.getDuration(path);
+            dur = probed > 0.2 ? probed : 4.0;
           }
-          _selectedVideoPath = _selectedVideoPaths.first;
-          _selectedVideoName = _selectedVideoNames.first;
+          _timelineClips.add(TimelineClip(
+            id: '${DateTime.now().microsecondsSinceEpoch}_${_timelineClips.length}',
+            path: path,
+            isImage: isImg,
+            sourceDurationSec: dur,
+          ));
+        }
+        setState(() {
+          _syncLegacyMediaLists();
         });
         LocalVideoServer.setVideoPath(_selectedVideoPath);
         _syncConfigToWeb();
-        await _updateVideoDuration();
       }
     }
   }
 
   void _removeVideoAt(int index) {
-    if (index >= 0 && index < _selectedVideoPaths.length) {
+    if (index >= 0 && index < _timelineClips.length) {
       setState(() {
-        _selectedVideoPaths.removeAt(index);
-        _selectedVideoNames.removeAt(index);
-        if (_selectedVideoPaths.isNotEmpty) {
-          _selectedVideoPath = _selectedVideoPaths.first;
-          _selectedVideoName = _selectedVideoNames.first;
-        } else {
-          _selectedVideoPath = null;
-          _selectedVideoName = null;
-        }
+        _timelineClips.removeAt(index);
+        _syncLegacyMediaLists();
       });
       LocalVideoServer.setVideoPath(_selectedVideoPath);
       _syncConfigToWeb();
-      _updateVideoDuration();
     }
   }
 
   void _clearVideo() {
+    _stopFullLivePreview();
     setState(() {
-      _selectedVideoPaths.clear();
-      _selectedVideoNames.clear();
-      _selectedVideoPath = null;
-      _selectedVideoName = null;
-      _selectedVideoDuration = 0.0;
+      _timelineClips.clear();
+      _syncLegacyMediaLists();
     });
     LocalVideoServer.setVideoPath(null);
     _syncConfigToWeb();
+  }
+
+  void _moveClip(int index, int delta) {
+    final target = index + delta;
+    if (index < 0 || index >= _timelineClips.length || target < 0 || target >= _timelineClips.length) return;
+    setState(() {
+      final item = _timelineClips.removeAt(index);
+      _timelineClips.insert(target, item);
+      _selectedClipIndex = target;
+      _syncLegacyMediaLists();
+    });
+    LocalVideoServer.setVideoPath(_selectedVideoPath);
+    _syncConfigToWeb();
+  }
+
+  Future<void> _cropClipAt(int index) async {
+    if (index < 0 || index >= _timelineClips.length) return;
+    final clip = _timelineClips[index];
+    final result = await showDialog<Rect>(
+      context: context,
+      builder: (_) => MediaCropDialog(clip: clip),
+    );
+    if (result != null && mounted) {
+      setState(() {
+        clip.cropRect = result;
+      });
+    }
+  }
+
+  void _splitClipAt(int index) {
+    if (index < 0 || index >= _timelineClips.length) return;
+    final clip = _timelineClips[index];
+    if (clip.playbackDurationSec <= 0.6) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Clip is too short to split.')),
+      );
+      return;
+    }
+    final parts = clip.splitAt(clip.playbackDurationSec / 2.0);
+    if (parts.length == 2) {
+      setState(() {
+        _timelineClips.removeAt(index);
+        _timelineClips.insertAll(index, parts);
+        _selectedClipIndex = index;
+        _syncLegacyMediaLists();
+      });
+    }
+  }
+
+  void _toggleFreezeAt(int index) {
+    if (index < 0 || index >= _timelineClips.length) return;
+    setState(() {
+      final clip = _timelineClips[index];
+      clip.freezeDurationSec = clip.freezeDurationSec > 0.1 ? 0.0 : 2.0;
+      _syncLegacyMediaLists();
+    });
+  }
+
+  Future<void> _editClipProperties(int index) async {
+    if (index < 0 || index >= _timelineClips.length) return;
+    final clip = _timelineClips[index];
+    double trimStart = clip.trimStartSec;
+    double trimEnd = clip.trimEndSec;
+    double speed = clip.speed;
+    double volume = clip.volume;
+    bool kenBurns = clip.kenBurns;
+    double photoDur = clip.playbackDurationSec;
+
+    await showModalBottomSheet(
+      context: context,
+      backgroundColor: const Color(0xFF1E293B),
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(16))),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModalState) => Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '${clip.isImage ? "Photo" : "Video"} Settings: ${clip.fileName}',
+                style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 14),
+                overflow: TextOverflow.ellipsis,
+              ),
+              const SizedBox(height: 12),
+              if (clip.isImage) ...[
+                Text('Photo Duration: ${photoDur.toStringAsFixed(1)}s',
+                    style: const TextStyle(color: Colors.white70, fontSize: 12)),
+                Slider(
+                  value: photoDur.clamp(1.0, 15.0),
+                  min: 1.0,
+                  max: 15.0,
+                  divisions: 28,
+                  activeColor: Colors.amber,
+                  onChanged: (v) => setModalState(() => photoDur = v),
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Smooth Zoom Motion (Ken Burns)',
+                      style: TextStyle(color: Colors.white, fontSize: 13)),
+                  value: kenBurns,
+                  activeColor: Colors.amber,
+                  onChanged: (v) => setModalState(() => kenBurns = v),
+                ),
+              ] else ...[
+                Text('Trim: ${trimStart.toStringAsFixed(1)}s - ${trimEnd.toStringAsFixed(1)}s (Max ${clip.sourceDurationSec.toStringAsFixed(1)}s)',
+                    style: const TextStyle(color: Colors.white70, fontSize: 12)),
+                RangeSlider(
+                  values: RangeValues(
+                    trimStart.clamp(0.0, clip.sourceDurationSec),
+                    trimEnd.clamp(0.2, clip.sourceDurationSec),
+                  ),
+                  min: 0.0,
+                  max: math.max(0.5, clip.sourceDurationSec),
+                  activeColor: Colors.blueAccent,
+                  onChanged: (rv) {
+                    if (rv.end - rv.start >= 0.3) {
+                      setModalState(() {
+                        trimStart = rv.start;
+                        trimEnd = rv.end;
+                      });
+                    }
+                  },
+                ),
+                Text('Clip Speed: ${speed.toStringAsFixed(2)}x',
+                    style: const TextStyle(color: Colors.white70, fontSize: 12)),
+                Slider(
+                  value: speed.clamp(0.5, 2.0),
+                  min: 0.5,
+                  max: 2.0,
+                  divisions: 15,
+                  activeColor: Colors.amber,
+                  onChanged: (v) => setModalState(() => speed = v),
+                ),
+                Text('Clip Audio Volume: ${(volume * 100).round()}%',
+                    style: const TextStyle(color: Colors.white70, fontSize: 12)),
+                Slider(
+                  value: volume.clamp(0.0, 1.0),
+                  min: 0.0,
+                  max: 1.0,
+                  divisions: 10,
+                  activeColor: Colors.greenAccent,
+                  onChanged: (v) => setModalState(() => volume = v),
+                ),
+              ],
+              const SizedBox(height: 8),
+              SizedBox(
+                width: double.infinity,
+                child: ElevatedButton(
+                  style: ElevatedButton.styleFrom(backgroundColor: Colors.amber, foregroundColor: Colors.black),
+                  onPressed: () {
+                    setState(() {
+                      if (clip.isImage) {
+                        clip.trimStartSec = 0.0;
+                        clip.trimEndSec = photoDur;
+                        clip.kenBurns = kenBurns;
+                      } else {
+                        clip.trimStartSec = trimStart;
+                        clip.trimEndSec = trimEnd;
+                        clip.speed = speed;
+                        clip.volume = volume;
+                      }
+                      _syncLegacyMediaLists();
+                    });
+                    Navigator.pop(ctx);
+                  },
+                  child: const Text('Apply Changes', style: TextStyle(fontWeight: FontWeight.bold)),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _pickPipLayer() async {
+    final result = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: ['mp4', 'mov', 'mkv', 'webm', 'jpg', 'jpeg', 'png', 'webp'],
+      allowMultiple: false,
+    );
+    if (result != null && result.files.isNotEmpty && result.files.first.path != null) {
+      setState(() {
+        _pipLayerPath = result.files.first.path;
+        _pipLayerName = result.files.first.name;
+      });
+    }
+  }
+
+  void _clearPipLayer() {
+    setState(() {
+      _pipLayerPath = null;
+      _pipLayerName = null;
+    });
+  }
+
+  void _stopFullLivePreview() {
+    _livePreviewTimer?.cancel();
+    _livePreviewTimer = null;
+    _voicePreviewPlayer?.pause();
+    if (mounted) {
+      setState(() {
+        _isLiveFullPreviewPlaying = false;
+        _isPlayingVoicePreview = false;
+      });
+    }
+  }
+
+  Future<void> _toggleFullLivePreview() async {
+    if (_isLiveFullPreviewPlaying) {
+      _stopFullLivePreview();
+      return;
+    }
+
+    if (_timelineClips.isEmpty && _scriptController.text.trim().isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Add at least 1 clip/photo or a script to preview.')),
+      );
+      return;
+    }
+
+    setState(() => _isLoadingLiveFullPreview = true);
+    try {
+      String? audioPath = _selectedAudioPath;
+      if ((audioPath == null || !File(audioPath).existsSync()) &&
+          _scriptController.text.trim().isNotEmpty) {
+        audioPath = await TtsService.generateSpeech(
+          text: _scriptController.text.trim(),
+          voice: _selectedVoice,
+          speed: _ttsSpeed,
+        );
+      }
+
+      if (audioPath != null && File(audioPath).existsSync()) {
+        _voicePreviewPlayer?.dispose();
+        _voicePreviewPlayer = VideoPlayerController.file(File(audioPath));
+        await _voicePreviewPlayer!.initialize();
+        await _voicePreviewPlayer!.seekTo(Duration.zero);
+        await _voicePreviewPlayer!.play();
+      }
+
+      _livePreviewClipIdx = 0;
+      _livePreviewElapsedSec = 0.0;
+      if (_timelineClips.isNotEmpty) {
+        LocalVideoServer.setVideoPath(_timelineClips.first.path);
+        _syncConfigToWeb();
+      }
+
+      setState(() {
+        _isLiveFullPreviewPlaying = true;
+        _isPlayingVoicePreview = audioPath != null;
+      });
+
+      _livePreviewTimer?.cancel();
+      _livePreviewTimer = Timer.periodic(const Duration(milliseconds: 250), (t) {
+        if (!mounted || !_isLiveFullPreviewPlaying) {
+          t.cancel();
+          return;
+        }
+        _livePreviewElapsedSec += 0.25;
+
+        if (_timelineClips.isNotEmpty) {
+          double acc = 0.0;
+          int targetIdx = 0;
+          final totalLoop = _timelineClips.fold<double>(0.0, (s, c) => s + c.effectiveDurationSec);
+          final posInLoop = totalLoop > 0 ? (_livePreviewElapsedSec % totalLoop) : 0.0;
+          for (int i = 0; i < _timelineClips.length; i++) {
+            acc += _timelineClips[i].effectiveDurationSec;
+            if (posInLoop <= acc) {
+              targetIdx = i;
+              break;
+            }
+          }
+          if (targetIdx != _livePreviewClipIdx) {
+            _livePreviewClipIdx = targetIdx;
+            LocalVideoServer.setVideoPath(_timelineClips[targetIdx].path);
+            _syncConfigToWeb();
+          }
+        }
+
+        final vp = _voicePreviewPlayer;
+        if (vp != null && vp.value.isInitialized) {
+          if (vp.value.position >= vp.value.duration && vp.value.duration > Duration.zero) {
+            _stopFullLivePreview();
+          }
+        }
+      });
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Live Preview Error: $e'), backgroundColor: Colors.redAccent),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isLoadingLiveFullPreview = false);
+    }
   }
 
   Future<void> _pickIntroVideo() async {
@@ -556,9 +886,12 @@ class _StudioScreenState extends State<StudioScreen> {
       await _saveSettings();
 
       if (mounted) {
+        final modeLabel = bundle.detectedMode == 'script'
+            ? '✍️ Script Detected -> News Bulletin Style में Polish की गई!'
+            : '🧠 Knowledge Detected -> पूरी News Script तैयार हो गई!';
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('🎉 हेडलाइन, सब-हेडलाइन, टिकर और स्क्रिप्ट तैयार हो गई!'),
+          SnackBar(
+            content: Text(modeLabel),
             backgroundColor: Colors.green,
           ),
         );
@@ -831,6 +1164,8 @@ class _StudioScreenState extends State<StudioScreen> {
       final outputPath = await VideoEngineService.renderVideo(
         videoPath: _selectedVideoPath!,
         videoPaths: _selectedVideoPaths,
+        timelineClips: _timelineClips,
+        pipVideoPath: _pipLayerPath,
         audioPath: mainAudioPath,
         overlayPath: overlayPath,
         config: _config,
@@ -933,28 +1268,152 @@ class _StudioScreenState extends State<StudioScreen> {
               // ==========================================
               _buildMonitorCard(monitorRatio, isVertical),
 
-              const SizedBox(height: 16),
+              const SizedBox(height: 12),
+
+          // Live Synchronized Full Preview Button (Video/Photo Timeline + Anchor Voice)
+          SizedBox(
+            width: double.infinity,
+            child: ElevatedButton.icon(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: _isLiveFullPreviewPlaying ? Colors.redAccent : const Color(0xFF2563EB),
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(vertical: 10),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+              ),
+              onPressed: _isLoadingLiveFullPreview ? null : _toggleFullLivePreview,
+              icon: _isLoadingLiveFullPreview
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                    )
+                  : Icon(_isLiveFullPreviewPlaying ? Icons.stop_circle : Icons.play_circle_fill, size: 20),
+              label: Text(
+                _isLoadingLiveFullPreview
+                    ? 'Preparing Live Voice & Timeline Preview...'
+                    : (_isLiveFullPreviewPlaying
+                        ? 'Stop Live Full Preview (Playing With Voice)'
+                        : 'Live Full Preview (Video + Anchor Voice)'),
+                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12),
+              ),
+            ),
+          ),
+
+          const SizedBox(height: 14),
 
               // ==========================================
               // 1. VIDEO FOOTAGE & CHANNEL LOGO
               // ==========================================
               _buildStep1Card(),
 
-              const SizedBox(height: 16),
+              const SizedBox(height: 12),
+
+          // Live Synchronized Full Preview Button (Video/Photo Timeline + Anchor Voice)
+          SizedBox(
+            width: double.infinity,
+            child: ElevatedButton.icon(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: _isLiveFullPreviewPlaying ? Colors.redAccent : const Color(0xFF2563EB),
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(vertical: 10),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+              ),
+              onPressed: _isLoadingLiveFullPreview ? null : _toggleFullLivePreview,
+              icon: _isLoadingLiveFullPreview
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                    )
+                  : Icon(_isLiveFullPreviewPlaying ? Icons.stop_circle : Icons.play_circle_fill, size: 20),
+              label: Text(
+                _isLoadingLiveFullPreview
+                    ? 'Preparing Live Voice & Timeline Preview...'
+                    : (_isLiveFullPreviewPlaying
+                        ? 'Stop Live Full Preview (Playing With Voice)'
+                        : 'Live Full Preview (Video + Anchor Voice)'),
+                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12),
+              ),
+            ),
+          ),
+
+          const SizedBox(height: 14),
 
               // ==========================================
               // 2. AUDIO & VOICEOVER ENGINE
               // ==========================================
               _buildStep2Card(),
 
-              const SizedBox(height: 16),
+              const SizedBox(height: 12),
+
+          // Live Synchronized Full Preview Button (Video/Photo Timeline + Anchor Voice)
+          SizedBox(
+            width: double.infinity,
+            child: ElevatedButton.icon(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: _isLiveFullPreviewPlaying ? Colors.redAccent : const Color(0xFF2563EB),
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(vertical: 10),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+              ),
+              onPressed: _isLoadingLiveFullPreview ? null : _toggleFullLivePreview,
+              icon: _isLoadingLiveFullPreview
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                    )
+                  : Icon(_isLiveFullPreviewPlaying ? Icons.stop_circle : Icons.play_circle_fill, size: 20),
+              label: Text(
+                _isLoadingLiveFullPreview
+                    ? 'Preparing Live Voice & Timeline Preview...'
+                    : (_isLiveFullPreviewPlaying
+                        ? 'Stop Live Full Preview (Playing With Voice)'
+                        : 'Live Full Preview (Video + Anchor Voice)'),
+                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12),
+              ),
+            ),
+          ),
+
+          const SizedBox(height: 14),
 
               // ==========================================
               // 3. BROADCAST LAYOUT, HEADLINES & TOGGLES
               // ==========================================
               _buildStep3Card(isVertical),
 
-              const SizedBox(height: 16),
+              const SizedBox(height: 12),
+
+          // Live Synchronized Full Preview Button (Video/Photo Timeline + Anchor Voice)
+          SizedBox(
+            width: double.infinity,
+            child: ElevatedButton.icon(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: _isLiveFullPreviewPlaying ? Colors.redAccent : const Color(0xFF2563EB),
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(vertical: 10),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+              ),
+              onPressed: _isLoadingLiveFullPreview ? null : _toggleFullLivePreview,
+              icon: _isLoadingLiveFullPreview
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                    )
+                  : Icon(_isLiveFullPreviewPlaying ? Icons.stop_circle : Icons.play_circle_fill, size: 20),
+              label: Text(
+                _isLoadingLiveFullPreview
+                    ? 'Preparing Live Voice & Timeline Preview...'
+                    : (_isLiveFullPreviewPlaying
+                        ? 'Stop Live Full Preview (Playing With Voice)'
+                        : 'Live Full Preview (Video + Anchor Voice)'),
+                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12),
+              ),
+            ),
+          ),
+
+          const SizedBox(height: 14),
 
               // ==========================================
               // 4. BROADCAST AUDIO MIXING & VIDEO TIMELINE
@@ -1046,7 +1505,38 @@ class _StudioScreenState extends State<StudioScreen> {
             ),
           ),
 
-          const SizedBox(height: 16),
+          const SizedBox(height: 12),
+
+          // Live Synchronized Full Preview Button (Video/Photo Timeline + Anchor Voice)
+          SizedBox(
+            width: double.infinity,
+            child: ElevatedButton.icon(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: _isLiveFullPreviewPlaying ? Colors.redAccent : const Color(0xFF2563EB),
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(vertical: 10),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+              ),
+              onPressed: _isLoadingLiveFullPreview ? null : _toggleFullLivePreview,
+              icon: _isLoadingLiveFullPreview
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                    )
+                  : Icon(_isLiveFullPreviewPlaying ? Icons.stop_circle : Icons.play_circle_fill, size: 20),
+              label: Text(
+                _isLoadingLiveFullPreview
+                    ? 'Preparing Live Voice & Timeline Preview...'
+                    : (_isLiveFullPreviewPlaying
+                        ? 'Stop Live Full Preview (Playing With Voice)'
+                        : 'Live Full Preview (Video + Anchor Voice)'),
+                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12),
+              ),
+            ),
+          ),
+
+          const SizedBox(height: 14),
 
           // Video Footage Screen Size Slider (70% - 250%) directly below monitor
           Row(
@@ -1132,7 +1622,7 @@ class _StudioScreenState extends State<StudioScreen> {
           ),
           const SizedBox(height: 8),
 
-          if (_selectedVideoPaths.isEmpty)
+          if (_timelineClips.isEmpty)
             InkWell(
               onTap: _pickVideo,
               child: Container(
@@ -1147,71 +1637,140 @@ class _StudioScreenState extends State<StudioScreen> {
                   children: const [
                     Icon(Icons.video_library_outlined, color: Colors.blueAccent, size: 28),
                     SizedBox(width: 12),
-                    Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text("Click to select video footage (1 or more)",
-                            style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13)),
-                        Text("MP4, MOV, WEBM, MKV (Multiple clips supported)",
-                            style: TextStyle(color: Colors.white54, fontSize: 11)),
-                      ],
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text("Click to add Videos & Photos (Timeline)",
+                              style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13)),
+                          Text("MP4, MOV, MKV + JPG, PNG (Crop, Trim, Split, Freeze, Multi-Clip)",
+                              style: TextStyle(color: Colors.white54, fontSize: 11)),
+                        ],
+                      ),
                     ),
                   ],
                 ),
               ),
             )
           else ...[
-            Column(
-              children: List.generate(_selectedVideoPaths.length, (index) {
-                final name = _selectedVideoNames.length > index ? _selectedVideoNames[index] : "clip_${index + 1}.mp4";
-                return Container(
-                  margin: const EdgeInsets.only(bottom: 8),
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF0F172A),
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: Colors.green.withOpacity(0.6)),
-                  ),
-                  child: Row(
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                        decoration: BoxDecoration(
-                          color: Colors.green.withOpacity(0.2),
-                          borderRadius: BorderRadius.circular(4),
-                        ),
-                        child: Text(
-                          "Clip ${index + 1}",
-                          style: const TextStyle(color: Colors.greenAccent, fontSize: 10, fontWeight: FontWeight.bold),
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Text(
-                          name,
-                          style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600, fontSize: 12),
-                          overflow: TextOverflow.ellipsis,
+            // InShot-style Horizontal Timeline Strip
+            SizedBox(
+              height: 82,
+              child: ListView.builder(
+                scrollDirection: Axis.horizontal,
+                itemCount: _timelineClips.length,
+                itemBuilder: (context, index) {
+                  final clip = _timelineClips[index];
+                  final isSelected = index == _selectedClipIndex;
+                  return GestureDetector(
+                    onTap: () {
+                      setState(() => _selectedClipIndex = index);
+                      LocalVideoServer.setVideoPath(clip.path);
+                      _syncConfigToWeb();
+                    },
+                    child: Container(
+                      width: 130,
+                      margin: const EdgeInsets.only(right: 8),
+                      padding: const EdgeInsets.all(8),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF0F172A),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
+                          color: isSelected ? Colors.amber : Colors.green.withOpacity(0.5),
+                          width: isSelected ? 2 : 1,
                         ),
                       ),
-                      InkWell(
-                        onTap: () => _removeVideoAt(index),
-                        child: const Padding(
-                          padding: EdgeInsets.all(4),
-                          child: Icon(Icons.close, color: Colors.redAccent, size: 18),
-                        ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Row(
+                            children: [
+                              Icon(
+                                clip.isImage ? Icons.photo : Icons.videocam,
+                                color: clip.isImage ? Colors.amber : Colors.greenAccent,
+                                size: 14,
+                              ),
+                              const SizedBox(width: 4),
+                              Expanded(
+                                child: Text(
+                                  "${index + 1}. ${clip.fileName}",
+                                  style: const TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                              InkWell(
+                                onTap: () => _removeVideoAt(index),
+                                child: const Icon(Icons.close, color: Colors.redAccent, size: 15),
+                              ),
+                            ],
+                          ),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Text(
+                                "${clip.effectiveDurationSec.toStringAsFixed(1)}s${clip.hasCrop ? ' • Crop' : ''}${clip.freezeDurationSec > 0 ? ' • ⏸' : ''}",
+                                style: const TextStyle(color: Colors.white70, fontSize: 10),
+                              ),
+                              Row(
+                                children: [
+                                  if (index > 0)
+                                    InkWell(
+                                      onTap: () => _moveClip(index, -1),
+                                      child: const Icon(Icons.chevron_left, color: Colors.white70, size: 16),
+                                    ),
+                                  if (index < _timelineClips.length - 1)
+                                    InkWell(
+                                      onTap: () => _moveClip(index, 1),
+                                      child: const Icon(Icons.chevron_right, color: Colors.white70, size: 16),
+                                    ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ],
                       ),
-                    ],
-                  ),
-                );
-              }),
+                    ),
+                  );
+                },
+              ),
             ),
+            const SizedBox(height: 8),
+
+            // Selected Clip InShot Action Toolbar
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+              decoration: BoxDecoration(
+                color: const Color(0xFF0F172A),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: Colors.white12),
+              ),
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    _buildClipToolBtn(Icons.crop, 'Crop', () => _cropClipAt(_selectedClipIndex)),
+                    _buildClipToolBtn(Icons.tune, 'Trim/Speed', () => _editClipProperties(_selectedClipIndex)),
+                    _buildClipToolBtn(Icons.content_cut, 'Split', () => _splitClipAt(_selectedClipIndex)),
+                    _buildClipToolBtn(
+                      Icons.pause_circle_outline,
+                      _timelineClips[_selectedClipIndex].freezeDurationSec > 0 ? 'Freeze ON' : 'Freeze +2s',
+                      () => _toggleFreezeAt(_selectedClipIndex),
+                      active: _timelineClips[_selectedClipIndex].freezeDurationSec > 0,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+
             Row(
               children: [
                 Expanded(
                   child: OutlinedButton.icon(
                     onPressed: _pickVideo,
                     icon: const Icon(Icons.add, size: 16, color: Colors.blueAccent),
-                    label: const Text("Add More Clips", style: TextStyle(color: Colors.blueAccent, fontSize: 12)),
+                    label: const Text("Add Videos / Photos", style: TextStyle(color: Colors.blueAccent, fontSize: 12)),
                     style: OutlinedButton.styleFrom(
                       side: const BorderSide(color: Colors.blueAccent),
                       padding: const EdgeInsets.symmetric(vertical: 8),
@@ -1232,9 +1791,77 @@ class _StudioScreenState extends State<StudioScreen> {
                 ),
               ],
             ),
+
+            const SizedBox(height: 10),
+            // Optional PiP / Layer Overlay (2nd Video or Photo)
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              decoration: BoxDecoration(
+                color: const Color(0xFF0F172A),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: Colors.purpleAccent.withOpacity(0.4)),
+              ),
+              child: Row(
+                children: [
+                  const Icon(Icons.layers, color: Colors.purpleAccent, size: 18),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      _pipLayerName != null ? 'PiP Layer: $_pipLayerName' : 'Optional PiP / B-Roll Layer (Video or Photo)',
+                      style: const TextStyle(color: Colors.white70, fontSize: 11),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  if (_pipLayerPath != null)
+                    IconButton(
+                      icon: const Icon(Icons.close, color: Colors.redAccent, size: 16),
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(),
+                      onPressed: _clearPipLayer,
+                    )
+                  else
+                    TextButton(
+                      onPressed: _pickPipLayer,
+                      style: TextButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 8)),
+                      child: const Text('Add Layer', style: TextStyle(color: Colors.purpleAccent, fontSize: 11)),
+                    ),
+                ],
+              ),
+            ),
           ],
 
-          const SizedBox(height: 16),
+          const SizedBox(height: 12),
+
+          // Live Synchronized Full Preview Button (Video/Photo Timeline + Anchor Voice)
+          SizedBox(
+            width: double.infinity,
+            child: ElevatedButton.icon(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: _isLiveFullPreviewPlaying ? Colors.redAccent : const Color(0xFF2563EB),
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(vertical: 10),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+              ),
+              onPressed: _isLoadingLiveFullPreview ? null : _toggleFullLivePreview,
+              icon: _isLoadingLiveFullPreview
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                    )
+                  : Icon(_isLiveFullPreviewPlaying ? Icons.stop_circle : Icons.play_circle_fill, size: 20),
+              label: Text(
+                _isLoadingLiveFullPreview
+                    ? 'Preparing Live Voice & Timeline Preview...'
+                    : (_isLiveFullPreviewPlaying
+                        ? 'Stop Live Full Preview (Playing With Voice)'
+                        : 'Live Full Preview (Video + Anchor Voice)'),
+                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12),
+              ),
+            ),
+          ),
+
+          const SizedBox(height: 14),
 
           // Channel Logo Section
           Row(
@@ -1307,7 +1934,38 @@ class _StudioScreenState extends State<StudioScreen> {
             ],
           ),
 
-          const SizedBox(height: 16),
+          const SizedBox(height: 12),
+
+          // Live Synchronized Full Preview Button (Video/Photo Timeline + Anchor Voice)
+          SizedBox(
+            width: double.infinity,
+            child: ElevatedButton.icon(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: _isLiveFullPreviewPlaying ? Colors.redAccent : const Color(0xFF2563EB),
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(vertical: 10),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+              ),
+              onPressed: _isLoadingLiveFullPreview ? null : _toggleFullLivePreview,
+              icon: _isLoadingLiveFullPreview
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                    )
+                  : Icon(_isLiveFullPreviewPlaying ? Icons.stop_circle : Icons.play_circle_fill, size: 20),
+              label: Text(
+                _isLoadingLiveFullPreview
+                    ? 'Preparing Live Voice & Timeline Preview...'
+                    : (_isLiveFullPreviewPlaying
+                        ? 'Stop Live Full Preview (Playing With Voice)'
+                        : 'Live Full Preview (Video + Anchor Voice)'),
+                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12),
+              ),
+            ),
+          ),
+
+          const SizedBox(height: 14),
 
           // 🎬 TV Channel Stinger Videos (Intro & Outro 3D Logo Clips)
           Container(
@@ -1849,7 +2507,38 @@ class _StudioScreenState extends State<StudioScreen> {
             ],
           ),
 
-          const SizedBox(height: 16),
+          const SizedBox(height: 12),
+
+          // Live Synchronized Full Preview Button (Video/Photo Timeline + Anchor Voice)
+          SizedBox(
+            width: double.infinity,
+            child: ElevatedButton.icon(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: _isLiveFullPreviewPlaying ? Colors.redAccent : const Color(0xFF2563EB),
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(vertical: 10),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+              ),
+              onPressed: _isLoadingLiveFullPreview ? null : _toggleFullLivePreview,
+              icon: _isLoadingLiveFullPreview
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                    )
+                  : Icon(_isLiveFullPreviewPlaying ? Icons.stop_circle : Icons.play_circle_fill, size: 20),
+              label: Text(
+                _isLoadingLiveFullPreview
+                    ? 'Preparing Live Voice & Timeline Preview...'
+                    : (_isLiveFullPreviewPlaying
+                        ? 'Stop Live Full Preview (Playing With Voice)'
+                        : 'Live Full Preview (Video + Anchor Voice)'),
+                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12),
+              ),
+            ),
+          ),
+
+          const SizedBox(height: 14),
 
           // Broadcast Graphics Toggles
           Container(
@@ -2341,6 +3030,39 @@ class _StudioScreenState extends State<StudioScreen> {
             ),
           ],
         ],
+      ),
+    );
+  }
+
+  Widget _buildClipToolBtn(IconData icon, String label, VoidCallback onTap, {bool active = false}) {
+    return Padding(
+      padding: const EdgeInsets.only(right: 6),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(6),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          decoration: BoxDecoration(
+            color: active ? Colors.amber.withOpacity(0.2) : Colors.white.withOpacity(0.06),
+            borderRadius: BorderRadius.circular(6),
+            border: Border.all(color: active ? Colors.amber : Colors.white12),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 14, color: active ? Colors.amber : Colors.white70),
+              const SizedBox(width: 5),
+              Text(
+                label,
+                style: TextStyle(
+                  color: active ? Colors.amber : Colors.white,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }

@@ -9,6 +9,7 @@ import 'package:ffmpeg_kit_flutter_full_gpl/return_code.dart';
 import 'package:ffmpeg_kit_flutter_full_gpl/ffmpeg_kit_config.dart';
 import 'package:path_provider/path_provider.dart';
 import '../models/broadcast_config.dart';
+import '../models/timeline_clip.dart';
 import 'overlay_renderer_service.dart';
 
 class VideoEngineService {
@@ -45,10 +46,196 @@ class VideoEngineService {
     return path.replaceAll('\\', '/').replaceAll("'", "'\\\\''").replaceAll(':', '\\:');
   }
 
+  /// Encodes a command using hardware h264_mediacodec first, falling back to libx264 ultrafast.
+  static Future<bool> _runWithHardwareFallback(List<String> baseArgs, String outputPath) async {
+    final hwArgs = [
+      ...baseArgs,
+      '-c:v', 'h264_mediacodec',
+      '-b:v', '4M',
+      '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac',
+      '-b:a', '128k',
+      outputPath,
+    ];
+    try {
+      final hwSession = await FFmpegKit.executeWithArguments(hwArgs);
+      final hwRc = await hwSession.getReturnCode();
+      if (ReturnCode.isSuccess(hwRc) && await File(outputPath).exists() && await File(outputPath).length() > 1024) {
+        return true;
+      }
+    } catch (_) {}
+
+    final swArgs = [
+      ...baseArgs,
+      '-c:v', 'libx264',
+      '-preset', 'ultrafast',
+      '-threads', '4',
+      '-crf', '23',
+      '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac',
+      '-b:a', '128k',
+      outputPath,
+    ];
+    final swSession = await FFmpegKit.executeWithArguments(swArgs);
+    final swRc = await swSession.getReturnCode();
+    return ReturnCode.isSuccess(swRc) && await File(outputPath).exists();
+  }
+
+  /// Normalizes a list of TimelineClips (videos + photos, with crop/trim/speed/freeze)
+  /// sequentially one-by-one and joins them via zero-RAM concat demuxer.
+  static Future<String> _prepareMergedTimelineFootage({
+    required List<TimelineClip> clips,
+    required int targetW,
+    required int targetH,
+    required double minTargetDuration,
+    required Function(double progress, String status) onProgress,
+    required List<File> tempFilesToCleanup,
+  }) async {
+    final tempDir = await getTemporaryDirectory();
+    final batchId = DateTime.now().millisecondsSinceEpoch;
+    final segmentPaths = <String>[];
+    double totalNormalizedDur = 0.0;
+
+    for (int i = 0; i < clips.length; i++) {
+      final clip = clips[i];
+      final pct = 0.08 + (0.24 * (i / clips.length));
+      onProgress(pct, "Optimizing clip ${i + 1}/${clips.length} (${clip.isImage ? 'Photo' : 'Video'})...");
+
+      final segPath = '${tempDir.path}/seg_${batchId}_$i.mp4';
+      tempFilesToCleanup.add(File(segPath));
+
+      final cropFilter = clip.hasCrop
+          ? 'crop=iw*${clip.cropRect.width.toStringAsFixed(4)}:ih*${clip.cropRect.height.toStringAsFixed(4)}:iw*${clip.cropRect.left.toStringAsFixed(4)}:ih*${clip.cropRect.top.toStringAsFixed(4)},'
+          : '';
+
+      if (clip.isImage) {
+        final dur = clip.effectiveDurationSec.clamp(0.5, 60.0);
+        final frames = (dur * 30).round().clamp(15, 1800);
+        final vFilter = clip.kenBurns
+            ? '${cropFilter}scale=${targetW * 2}:${targetH * 2}:force_original_aspect_ratio=increase,crop=${targetW * 2}:${targetH * 2},zoompan=z=\'min(zoom+0.0008,1.12)\':x=\'iw/2-(iw/zoom/2)\':y=\'ih/2-(ih/zoom/2)\':d=$frames:s=${targetW}x${targetH}:fps=30,setsar=1'
+            : '${cropFilter}scale=$targetW:$targetH:force_original_aspect_ratio=increase,crop=$targetW:$targetH,fps=30,setsar=1';
+
+        final ok = await _runWithHardwareFallback([
+          '-y',
+          '-loop', '1',
+          '-i', clip.path,
+          '-f', 'lavfi',
+          '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100',
+          '-t', dur.toStringAsFixed(2),
+          '-vf', vFilter,
+          '-shortest',
+        ], segPath);
+
+        if (!ok) {
+          throw Exception("Failed to process photo ${clip.fileName}");
+        }
+        segmentPaths.add(segPath);
+        totalNormalizedDur += dur;
+      } else {
+        final clipHasAudio = await hasAudio(clip.path);
+        final srcSpan = clip.activeSourceSpanSec;
+        final spd = clip.speed.clamp(0.5, 2.0);
+        final freeze = clip.freezeDurationSec.clamp(0.0, 30.0);
+
+        final vParts = <String>[];
+        if (cropFilter.isNotEmpty) {
+          vParts.add(cropFilter.substring(0, cropFilter.length - 1));
+        }
+        if ((spd - 1.0).abs() > 0.02) {
+          vParts.add('setpts=${(1.0 / spd).toStringAsFixed(4)}*PTS');
+        }
+        vParts.add('scale=$targetW:$targetH:force_original_aspect_ratio=increase');
+        vParts.add('crop=$targetW:$targetH');
+        vParts.add('fps=30');
+        vParts.add('setsar=1');
+        if (freeze > 0.05) {
+          vParts.add('tpad=stop_mode=clone:stop_duration=${freeze.toStringAsFixed(2)}');
+        }
+
+        final vChain = '[0:v]${vParts.join(',')}[vseg]';
+        String aChain;
+        final extraInputs = <String>[];
+
+        if (clipHasAudio && clip.volume > 0.01) {
+          final aParts = <String>[];
+          if ((spd - 1.0).abs() > 0.02) {
+            aParts.add('atempo=${spd.toStringAsFixed(2)}');
+          }
+          if ((clip.volume - 1.0).abs() > 0.02) {
+            aParts.add('volume=${clip.volume.toStringAsFixed(2)}');
+          }
+          aParts.add('aformat=sample_rates=44100:channel_layouts=stereo');
+          if (freeze > 0.05) {
+            aParts.add('apad=pad_dur=${freeze.toStringAsFixed(2)}');
+          }
+          aChain = '[0:a]${aParts.join(',')}[aseg]';
+        } else {
+          final segDur = clip.effectiveDurationSec;
+          extraInputs.addAll(['-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100']);
+          aChain = '[1:a]atrim=0:${segDur.toStringAsFixed(2)},aformat=sample_rates=44100:channel_layouts=stereo[aseg]';
+        }
+
+        final ok = await _runWithHardwareFallback([
+          '-y',
+          '-ss', clip.trimStartSec.toStringAsFixed(2),
+          '-t', srcSpan.toStringAsFixed(2),
+          '-i', clip.path,
+          ...extraInputs,
+          '-filter_complex', '$vChain;$aChain',
+          '-map', '[vseg]',
+          '-map', '[aseg]',
+        ], segPath);
+
+        if (!ok) {
+          throw Exception("Failed to process video clip ${clip.fileName}");
+        }
+        segmentPaths.add(segPath);
+        totalNormalizedDur += clip.effectiveDurationSec;
+      }
+    }
+
+    // Build zero-RAM concat list (repeat sequence if shorter than targetDuration)
+    int loopsNeeded = 1;
+    if (totalNormalizedDur > 0.2 && totalNormalizedDur < minTargetDuration) {
+      loopsNeeded = (minTargetDuration / totalNormalizedDur).ceil().clamp(1, 12);
+    }
+
+    final concatListFile = File('${tempDir.path}/concat_$batchId.txt');
+    tempFilesToCleanup.add(concatListFile);
+    final sb = StringBuffer();
+    for (int l = 0; l < loopsNeeded; l++) {
+      for (final sp in segmentPaths) {
+        final escaped = sp.replaceAll("'", "'\\''");
+        sb.writeln("file '$escaped'");
+      }
+    }
+    await concatListFile.writeAsString(sb.toString());
+
+    final mergedPath = '${tempDir.path}/merged_$batchId.mp4';
+    tempFilesToCleanup.add(File(mergedPath));
+
+    onProgress(0.34, "Joining ${clips.length} clips seamlessly...");
+    final concatSession = await FFmpegKit.executeWithArguments([
+      '-y',
+      '-f', 'concat',
+      '-safe', '0',
+      '-i', concatListFile.path,
+      '-c', 'copy',
+      mergedPath,
+    ]);
+    final rc = await concatSession.getReturnCode();
+    if (!ReturnCode.isSuccess(rc) || !await File(mergedPath).exists()) {
+      throw Exception("Failed to concatenate normalized clips.");
+    }
+    return mergedPath;
+  }
+
   /// Renders broadcast-grade news video with hardware acceleration on mobile.
   static Future<String> renderVideo({
     required String videoPath,
     List<String>? videoPaths,
+    List<TimelineClip>? timelineClips,
+    String? pipVideoPath,
     String? audioPath,
     required String overlayPath,
     required BroadcastConfig config,
@@ -59,74 +246,118 @@ class VideoEngineService {
   }) async {
     onProgress(0.05, "Analyzing media streams...");
 
-    final clips = (videoPaths != null && videoPaths.isNotEmpty)
-        ? videoPaths
-        : [videoPath];
-    final isMultiClip = clips.length > 1;
-
-    final clipDurs = <double>[];
-    final clipHasAudios = <bool>[];
-    double totalClipsDur = 0.0;
-    bool hasAnyFootageAudio = false;
-
-    for (final c in clips) {
-      final dur = await getDuration(c);
-      final hasAud = await hasAudio(c);
-      clipDurs.add(dur > 0 ? dur : 1.0);
-      clipHasAudios.add(hasAud);
-      totalClipsDur += (dur > 0 ? dur : 1.0);
-      if (hasAud) hasAnyFootageAudio = true;
-    }
-
-    final videoDur = totalClipsDur > 0 ? totalClipsDur : await getDuration(videoPath);
-    final hasMainAudio = audioPath != null && audioPath.isNotEmpty && File(audioPath).existsSync();
-    final audioDur = hasMainAudio ? await getDuration(audioPath!) : 0.0;
-    final outroDur = (outroAudioPath != null && File(outroAudioPath).existsSync()) ? await getDuration(outroAudioPath) : 0.0;
-    final videoHasAudio = isMultiClip ? hasAnyFootageAudio : await hasAudio(videoPath);
+    final tempFilesToCleanup = <File>[];
 
     final isVertical = config.aspectRatio == "9:16";
     final targetW = isVertical ? 720 : 1280;
     final targetH = isVertical ? 1280 : 720;
 
-    // Calculate total duration based on broadcast mode
-    double targetDuration;
-    double groundDur = config.groundClipDuration;
+    final hasMainAudio = audioPath != null && audioPath.isNotEmpty && File(audioPath).existsSync();
+    final audioDur = hasMainAudio ? await getDuration(audioPath!) : 0.0;
+    final outroDur = (outroAudioPath != null && File(outroAudioPath).existsSync()) ? await getDuration(outroAudioPath) : 0.0;
+    final double groundDur = config.groundClipDuration;
 
+    // Determine if we should use the sequential zero-OOM timeline pre-processor
+    final List<TimelineClip> effectiveClips = (timelineClips != null && timelineClips.isNotEmpty)
+        ? timelineClips
+        : (videoPaths != null && videoPaths.isNotEmpty
+            ? videoPaths
+                .asMap()
+                .entries
+                .map((e) => TimelineClip(
+                      id: 'legacy_${e.key}',
+                      path: e.value,
+                      isImage: TimelineClip.isImagePath(e.value),
+                      sourceDurationSec: 4.0,
+                    ))
+                .toList()
+            : [
+                TimelineClip(
+                  id: 'single_0',
+                  path: videoPath,
+                  isImage: TimelineClip.isImagePath(videoPath),
+                  sourceDurationSec: 4.0,
+                )
+              ]);
+
+    // Populate actual video durations for any clip that still has default placeholder
+    double rawTimelineDur = 0.0;
+    for (final c in effectiveClips) {
+      if (!c.isImage && c.sourceDurationSec <= 0.1) {
+        final d = await getDuration(c.path);
+        c.sourceDurationSec = d > 0 ? d : 4.0;
+        if (c.trimEndSec <= 0.1) c.trimEndSec = c.sourceDurationSec;
+      }
+      rawTimelineDur += c.effectiveDurationSec;
+    }
+
+    double targetDuration;
     if (hasMainAudio) {
       if (config.audioMixMode == "intro_then_ground_outro") {
         targetDuration = audioDur + groundDur + outroDur;
       } else if (config.audioMixMode == "intro_then_ground") {
         targetDuration = audioDur + groundDur;
       } else {
-        targetDuration = audioDur > 0 ? audioDur : (videoDur > 0 ? videoDur : 15.0);
+        targetDuration = audioDur > 0 ? audioDur : (rawTimelineDur > 0 ? rawTimelineDur : 15.0);
       }
     } else {
-      targetDuration = videoDur > 0 ? videoDur : 15.0;
+      targetDuration = rawTimelineDur > 0 ? rawTimelineDur : 15.0;
     }
 
-    onProgress(0.15, "Configuring hardware-accelerated video pipeline...");
+    final needsTimelinePreprocess = effectiveClips.length > 1 ||
+        effectiveClips.any((c) =>
+            c.isImage ||
+            c.hasCrop ||
+            c.trimStartSec > 0.05 ||
+            (c.sourceDurationSec - c.trimEndSec).abs() > 0.1 ||
+            (c.speed - 1.0).abs() > 0.02 ||
+            c.freezeDurationSec > 0.05);
+
+    String activeFootagePath = videoPath;
+    if (needsTimelinePreprocess) {
+      activeFootagePath = await _prepareMergedTimelineFootage(
+        clips: effectiveClips,
+        targetW: targetW,
+        targetH: targetH,
+        minTargetDuration: targetDuration,
+        onProgress: onProgress,
+        tempFilesToCleanup: tempFilesToCleanup,
+      );
+    }
+
+    final videoDur = await getDuration(activeFootagePath);
+    final videoHasAudio = await hasAudio(activeFootagePath);
+
+    if (!hasMainAudio && videoDur > 0) {
+      targetDuration = videoDur;
+    }
+
+    onProgress(0.38, "Configuring hardware-accelerated video pipeline...");
 
     final appDir = await getApplicationDocumentsDirectory();
     final timestamp = DateTime.now().millisecondsSinceEpoch;
     final outputPath = '${appDir.path}/shree_news_broadcast_$timestamp.mp4';
 
-    // Prepare inputs
+    // Prepare inputs (always single normalized footage stream -> zero OOM!)
     final inputArgs = <String>[];
-
     int nextInputIdx = 0;
-    if (!isMultiClip) {
-      // Single background video
-      if (videoDur > 0 && videoDur < targetDuration) {
-        inputArgs.addAll(['-stream_loop', '-1']);
+
+    if (videoDur > 0 && videoDur < targetDuration) {
+      inputArgs.addAll(['-stream_loop', '-1']);
+    }
+    inputArgs.addAll(['-i', activeFootagePath]);
+    nextInputIdx = 1;
+
+    int? pipInIdx;
+    bool pipIsImage = false;
+    if (pipVideoPath != null && pipVideoPath.isNotEmpty && File(pipVideoPath).existsSync()) {
+      pipIsImage = TimelineClip.isImagePath(pipVideoPath);
+      if (pipIsImage) {
+        inputArgs.addAll(['-loop', '1', '-i', pipVideoPath]);
+      } else {
+        inputArgs.addAll(['-stream_loop', '-1', '-i', pipVideoPath]);
       }
-      inputArgs.addAll(['-i', videoPath]);
-      nextInputIdx = 1;
-    } else {
-      // Multiple background video clips
-      for (int k = 0; k < clips.length; k++) {
-        inputArgs.addAll(['-i', clips[k]]);
-      }
-      nextInputIdx = clips.length;
+      pipInIdx = nextInputIdx++;
     }
 
     int? mainAudioInIdx;
@@ -175,29 +406,27 @@ class VideoEngineService {
     int groundVidInIdx = 0;
     int outroVidInIdx = 0;
 
-    // Dedicated inputs for restart footage (single-clip mode)
-    if (!isMultiClip) {
-      if (hasMainAudio && config.audioMixMode == "intro_then_ground" && config.restartFootage) {
+    // Dedicated inputs for restart footage (using single activeFootagePath)
+    if (hasMainAudio && config.audioMixMode == "intro_then_ground" && config.restartFootage) {
+      groundVidInIdx = nextInputIdx++;
+      if (videoDur > 0 && videoDur < targetDuration) {
+        inputArgs.addAll(['-stream_loop', '-1']);
+      }
+      inputArgs.addAll(['-i', activeFootagePath]);
+    } else if (hasMainAudio && config.audioMixMode == "intro_then_ground_outro") {
+      if (config.restartFootage) {
         groundVidInIdx = nextInputIdx++;
         if (videoDur > 0 && videoDur < targetDuration) {
           inputArgs.addAll(['-stream_loop', '-1']);
         }
-        inputArgs.addAll(['-i', videoPath]);
-      } else if (hasMainAudio && config.audioMixMode == "intro_then_ground_outro") {
-        if (config.restartFootage) {
-          groundVidInIdx = nextInputIdx++;
-          if (videoDur > 0 && videoDur < targetDuration) {
-            inputArgs.addAll(['-stream_loop', '-1']);
-          }
-          inputArgs.addAll(['-i', videoPath]);
+        inputArgs.addAll(['-i', activeFootagePath]);
+      }
+      if (config.restartOutroFootage) {
+        outroVidInIdx = nextInputIdx++;
+        if (videoDur > 0 && videoDur < targetDuration) {
+          inputArgs.addAll(['-stream_loop', '-1']);
         }
-        if (config.restartOutroFootage) {
-          outroVidInIdx = nextInputIdx++;
-          if (videoDur > 0 && videoDur < targetDuration) {
-            inputArgs.addAll(['-stream_loop', '-1']);
-          }
-          inputArgs.addAll(['-i', videoPath]);
-        }
+        inputArgs.addAll(['-i', activeFootagePath]);
       }
     }
 
@@ -228,42 +457,11 @@ class VideoEngineService {
     final overlayInIdx = nextInputIdx++;
     inputArgs.addAll(['-i', overlayPath]);
 
-    // Build unified linear filter graph (avoids out-of-order stream reference bugs)
+    // Build unified linear filter graph (single footage stream -> zero OOM)
     final filterChains = <String>[];
     String baseVideo;
 
-    // Calculate loops needed if total clips duration is less than target duration
-    int loopsNeeded = 1;
-    if (isMultiClip && totalClipsDur > 0 && totalClipsDur < targetDuration) {
-      loopsNeeded = (targetDuration / totalClipsDur).ceil().clamp(1, 10);
-    }
-
-    if (isMultiClip) {
-      // 1. Scale each input clip to target resolution
-      for (int k = 0; k < clips.length; k++) {
-        filterChains.add("[$k:v]scale=$targetW:$targetH:force_original_aspect_ratio=increase,crop=$targetW:$targetH,setsar=1,fps=30[vraw_$k]");
-      }
-
-      if (loopsNeeded <= 1) {
-        final concatInputs = List.generate(clips.length, (k) => "[vraw_$k]").join();
-        filterChains.add("${concatInputs}concat=n=${clips.length}:v=1:a=0[v_seq]");
-      } else {
-        // Zero-OOM split looping: split each scaled stream into loopsNeeded branches without RAM buffering
-        for (int k = 0; k < clips.length; k++) {
-          final splitLabels = List.generate(loopsNeeded, (l) => "[v_${k}_$l]").join();
-          filterChains.add("[vraw_$k]split=$loopsNeeded$splitLabels");
-        }
-        final seq = <String>[];
-        for (int l = 0; l < loopsNeeded; l++) {
-          for (int k = 0; k < clips.length; k++) {
-            seq.add("[v_${k}_$l]");
-          }
-        }
-        final totalSegs = clips.length * loopsNeeded;
-        filterChains.add("${seq.join()}concat=n=$totalSegs:v=1:a=0[v_seq]");
-      }
-      baseVideo = "[v_seq]";
-    } else if (hasMainAudio && config.audioMixMode == "intro_then_ground_outro") {
+    if (hasMainAudio && config.audioMixMode == "intro_then_ground_outro") {
       if (config.restartFootage && config.restartOutroFootage) {
         filterChains.add(
           "[0:v]trim=0:${audioDur.toStringAsFixed(2)},setpts=PTS-STARTPTS[v1_cut];"
@@ -286,35 +484,42 @@ class VideoEngineService {
       baseVideo = "[0:v]";
     }
 
+    // Optional PiP / Layer overlay onto baseVideo before framing
+    if (pipInIdx != null) {
+      final pipW = (targetW * 0.28).round() ~/ 2 * 2;
+      final pipH = (targetH * 0.28).round() ~/ 2 * 2;
+      final pipPad = 24;
+      filterChains.add(
+        "[$pipInIdx:v]scale=$pipW:$pipH:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1[vpip_layer];"
+        "$baseVideo[vpip_layer]overlay=x='W-w-$pipPad':y='$pipPad':shortest=1[v_with_pip]",
+      );
+      baseVideo = "[v_with_pip]";
+    }
+
     // Scaling & framing logic: composite video with background into [vbase]
-    // Uses mathematical centering (W-w)/2 and (H-h)/2 so footage is 100% centered horizontally & vertically!
+    // Always uses OverlayRendererService.calculateFrameLayout(config) so 16:9 top/bottom
+    // red waves background matches the UI preview 1:1.
     if (config.frameScale >= 250.0) {
-      // Full screen footage behind graphics
       filterChains.add(
         "$baseVideo scale=$targetW:$targetH:force_original_aspect_ratio=increase,"
         "crop=$targetW:$targetH,setsar=1[vbase]",
       );
     } else {
-      // Framed inside broadcast window
       if (!isVertical) {
-        // 16:9 Landscape Mode
+        // 16:9 Landscape Mode - matches OverlayRendererService 1:1
         final scaleX = targetW / 1920.0;
         final scaleY = targetH / 1080.0;
         final layout = OverlayRendererService.calculateFrameLayout(config);
-        final topBound = config.enableTopBar ? (148.0 * scaleY) : 0.0;
-        final bottomBound = (config.enableTicker ? 768.0 : 900.0) * scaleY;
-        final availH = math.max(100.0, bottomBound - topBound);
 
-        final bool isCustomLayout = config.enableSidebar || config.enableAnchor;
-        final int vidX = isCustomLayout ? (layout.x * scaleX).round() : 0;
-        final int vidW = isCustomLayout ? math.max(2, (layout.w * scaleX).round() ~/ 2 * 2) : targetW;
-        final int vidY = isCustomLayout ? (layout.y * scaleY).round() : topBound.round();
-        final int vidH = isCustomLayout ? math.max(2, (layout.h * scaleY).round() ~/ 2 * 2) : availH.round();
+        final int vidX = (layout.x * scaleX).round();
+        final int vidW = math.max(2, (layout.w * scaleX).round() ~/ 2 * 2);
+        final int vidY = (layout.y * scaleY).round();
+        final int vidH = math.max(2, (layout.h * scaleY).round() ~/ 2 * 2);
 
         if (bgInIdx != null) {
           filterChains.add("[$bgInIdx:v]scale=$targetW:$targetH:force_original_aspect_ratio=increase,crop=$targetW:$targetH,setsar=1[vbg]");
         } else {
-          filterChains.add("color=c=#0c1440:s=${targetW}x${targetH}:d=${targetDuration.toStringAsFixed(2)}[vbg]");
+          filterChains.add("color=c=#800101:s=${targetW}x${targetH}:d=${targetDuration.toStringAsFixed(2)}[vbg]");
         }
         filterChains.add(
           "$baseVideo scale=$vidW:$vidH:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1[vpip]",
@@ -424,43 +629,9 @@ class VideoEngineService {
       filterChains.add("[v_news_plate]fps=30,setpts=PTS-STARTPTS,setsar=1[v_news_body]");
     }
 
-    // Audio filter graph setup with multi-clip and zero-failure fallback
+    // Audio filter graph setup (single normalized footage stream)
     final introVol = config.muteDuringAnchor ? 0.0 : config.footageVolume;
-
-    String? footageAudioTag;
-    if (isMultiClip) {
-      if (hasAnyFootageAudio) {
-        for (int k = 0; k < clips.length; k++) {
-          if (clipHasAudios[k]) {
-            filterChains.add("[$k:a]aformat=sample_rates=44100:channel_layouts=stereo[araw_$k]");
-          } else {
-            filterChains.add("aevalsrc=0:d=${clipDurs[k].toStringAsFixed(2)}:s=44100[araw_$k]");
-          }
-        }
-        if (loopsNeeded <= 1) {
-          final concatAudioInputs = List.generate(clips.length, (k) => "[araw_$k]").join();
-          filterChains.add("${concatAudioInputs}concat=n=${clips.length}:v=0:a=1[a_footage_stream]");
-        } else {
-          for (int k = 0; k < clips.length; k++) {
-            final splitLabels = List.generate(loopsNeeded, (l) => "[a_${k}_$l]").join();
-            filterChains.add("[araw_$k]asplit=$loopsNeeded$splitLabels");
-          }
-          final aseq = <String>[];
-          for (int l = 0; l < loopsNeeded; l++) {
-            for (int k = 0; k < clips.length; k++) {
-              aseq.add("[a_${k}_$l]");
-            }
-          }
-          final totalSegs = clips.length * loopsNeeded;
-          filterChains.add("${aseq.join()}concat=n=$totalSegs:v=0:a=1[a_footage_stream]");
-        }
-        footageAudioTag = "[a_footage_stream]";
-      }
-    } else {
-      if (videoHasAudio) {
-        footageAudioTag = "[0:a]";
-      }
-    }
+    final String? footageAudioTag = videoHasAudio ? "[0:a]" : null;
 
     if (!hasMainAudio) {
       // No voiceover script: play footage sound directly (or silence if video has no audio)
@@ -544,50 +715,44 @@ class VideoEngineService {
 
     final fullFilterComplex = filterChains.join(';');
 
-    final cmd = [
+    final baseRenderArgs = [
       "-y",
       ...inputArgs,
       "-filter_complex", fullFilterComplex,
       "-map", "[vout]",
       "-map", "[aout]",
-      "-c:v", "libx264",
-      "-preset", "ultrafast",
-      "-threads", "4",
-      "-crf", "24",
-      "-c:a", "aac",
-      "-b:a", "192k",
-      "-pix_fmt", "yuv420p",
       "-t", totalOutputDuration.toStringAsFixed(2),
       "-movflags", "+faststart",
-      outputPath,
     ];
 
-    onProgress(0.35, "Rendering TV broadcast video locally...");
+    onProgress(0.45, "Rendering TV broadcast video with hardware acceleration...");
 
     FFmpegKitConfig.enableStatisticsCallback((stats) {
       final timeMs = stats.getTime();
       if (timeMs > 0 && totalOutputDuration > 0) {
         final currentSec = timeMs / 1000.0;
-        final p = 0.35 + ((currentSec / totalOutputDuration) * 0.60).clamp(0.0, 0.60);
-        onProgress(p, "Rendering video with mobile GPU: ${(p * 100).toInt()}%...");
+        final p = 0.45 + ((currentSec / totalOutputDuration) * 0.52).clamp(0.0, 0.52);
+        onProgress(p, "Rendering video: ${(p * 100).toInt()}%...");
       }
     });
 
     try {
-      final session = await FFmpegKit.executeWithArguments(cmd);
-      final returnCode = await session.getReturnCode();
-
-      if (ReturnCode.isSuccess(returnCode) && await File(outputPath).exists()) {
+      final ok = await _runWithHardwareFallback(baseRenderArgs, outputPath);
+      if (ok && await File(outputPath).exists()) {
         onProgress(1.0, "Broadcast video ready!");
         return outputPath;
       } else {
-        final logs = await session.getAllLogsAsString();
-        throw Exception("FFmpeg Rendering Failed:\n$logs");
+        throw Exception("FFmpeg Rendering Failed on both hardware and software encoders.");
       }
     } finally {
       if (tempTickerTextFile != null && tempTickerTextFile.existsSync()) {
         try {
           tempTickerTextFile.deleteSync();
+        } catch (_) {}
+      }
+      for (final f in tempFilesToCleanup) {
+        try {
+          if (f.existsSync()) f.deleteSync();
         } catch (_) {}
       }
     }

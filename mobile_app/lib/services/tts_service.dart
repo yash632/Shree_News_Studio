@@ -4,6 +4,8 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
+import 'package:ffmpeg_kit_flutter_full_gpl/ffmpeg_kit.dart';
+import 'package:ffmpeg_kit_flutter_full_gpl/return_code.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:http/http.dart' as http;
 
@@ -37,8 +39,8 @@ class TtsService {
   }
 
   /// Generates natural Hindi speech audio.
-  /// Uses authentic Microsoft Edge Neural TTS (Madhur / Swara / Andrew);
-  /// falls back to Google TTS only in case of complete offline outage.
+  /// Retries the SAME TTS voice and speed parameters on transient failure
+  /// instead of silently falling back to a different 1.0x voice.
   static Future<String> generateSpeech({
     required String text,
     String voice = 'hi-IN-MadhurNeural',
@@ -53,60 +55,101 @@ class TtsService {
     final timestamp = DateTime.now().millisecondsSinceEpoch;
     final outputFile = File('${tempDir.path}/tts_$timestamp.mp3');
 
-    // 1. If backend URL is provided, try backend REST endpoint first
+    // 1. If backend URL is provided, try backend REST endpoint (with retry on transient failure)
     if (backendUrl != null && backendUrl.isNotEmpty) {
-      try {
-        final uri = Uri.parse('$backendUrl/api/preview-voice');
-        final res = await http.post(
-          uri,
-          headers: {'Content-Type': 'application/json'},
-          body: jsonEncode({
-            'text': text,
-            'voice': voice,
-            'speed': speed,
-          }),
-        ).timeout(const Duration(seconds: 6));
+      for (int attempt = 0; attempt < 2; attempt++) {
+        try {
+          final uri = Uri.parse('$backendUrl/api/preview-voice');
+          final res = await http.post(
+            uri,
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'text': text,
+              'voice': voice,
+              'speed': speed,
+            }),
+          ).timeout(const Duration(seconds: 8));
 
-        if (res.statusCode == 200) {
-          final data = jsonDecode(res.body);
-          if (data['success'] == true && data['audio_url'] != null) {
-            String audioUrl = data['audio_url'];
-            if (!audioUrl.startsWith('http')) {
-              audioUrl = '$backendUrl$audioUrl';
-            }
-            final audioRes = await http.get(Uri.parse(audioUrl));
-            if (audioRes.statusCode == 200 && audioRes.bodyBytes.length > 500) {
-              await outputFile.writeAsBytes(audioRes.bodyBytes);
-              return outputFile.path;
+          if (res.statusCode == 200) {
+            final data = jsonDecode(res.body);
+            if (data['success'] == true && data['audio_url'] != null) {
+              String audioUrl = data['audio_url'];
+              if (!audioUrl.startsWith('http')) {
+                audioUrl = '$backendUrl$audioUrl';
+              }
+              final audioRes = await http.get(Uri.parse(audioUrl));
+              if (audioRes.statusCode == 200 && audioRes.bodyBytes.length > 500) {
+                await outputFile.writeAsBytes(audioRes.bodyBytes);
+                return outputFile.path;
+              }
             }
           }
-        }
-      } catch (_) {}
-    }
-
-    // 2. Microsoft Edge Neural WebSocket with DRM Sec-MS-GEC Authentication
-    String rateStr = '+0%';
-    if (speed != 1.0) {
-      final pct = ((speed - 1.0) * 100).round();
-      rateStr = pct >= 0 ? '+$pct%' : '$pct%';
-    }
-
-    try {
-      final edgeAudio = await _generateEdgeTts(
-        text: text,
-        voice: voice,
-        rateStr: rateStr,
-        outputFile: outputFile,
-      );
-      if (edgeAudio != null && await File(edgeAudio).exists() && await File(edgeAudio).length() > 500) {
-        return edgeAudio;
+        } catch (_) {}
+        if (attempt == 0) await Future.delayed(const Duration(milliseconds: 400));
       }
-    } catch (e) {
-      print('Edge TTS WebSocket attempt failed ($e), using Google Hindi TTS...');
     }
 
-    // 3. Fallback: Google Hindi TTS
-    return await _generateGoogleHindiTts(text, outputFile);
+    // 2. If user explicitly selected Google Studio voice, use Google TTS + FFmpeg atempo for exact speed
+    if (voice == 'google-hi') {
+      for (int attempt = 0; attempt < 3; attempt++) {
+        try {
+          final rawPath = await _generateGoogleHindiTts(text, outputFile);
+          return await _applySpeedIfNeeded(rawPath, speed);
+        } catch (e) {
+          if (attempt == 2) rethrow;
+          await Future.delayed(Duration(milliseconds: 500 * (attempt + 1)));
+        }
+      }
+    }
+
+    // 3. Microsoft Edge Neural WebSocket: retry the SAME voice + speed up to 3 times
+    final pct = ((speed - 1.0) * 100).round();
+    final rateStr = pct >= 0 ? '+$pct%' : '$pct%';
+
+    for (int attempt = 0; attempt < 3; attempt++) {
+      try {
+        final edgeAudio = await _generateEdgeTts(
+          text: text,
+          voice: voice,
+          rateStr: rateStr,
+          outputFile: outputFile,
+        );
+        if (edgeAudio != null &&
+            await File(edgeAudio).exists() &&
+            await File(edgeAudio).length() > 500) {
+          return edgeAudio;
+        }
+      } catch (e) {
+        print('Edge TTS attempt ${attempt + 1}/3 failed ($e) for $voice @ $rateStr');
+      }
+      if (attempt < 2) {
+        await Future.delayed(Duration(milliseconds: 600 * (attempt + 1)));
+      }
+    }
+
+    throw Exception(
+      'Voice generation failed for $voice (${speed.toStringAsFixed(2)}x) after 3 attempts. Please check internet connection and try again.',
+    );
+  }
+
+  /// Applies exact FFmpeg atempo speed adjustment (used for google-hi or non-SSML voices).
+  static Future<String> _applySpeedIfNeeded(String inputPath, double speed) async {
+    if ((speed - 1.0).abs() < 0.02) return inputPath;
+    final clamped = speed.clamp(0.5, 2.0);
+    final outPath = inputPath.replaceAll('.mp3', '_spd.mp3');
+    final session = await FFmpegKit.executeWithArguments([
+      '-y',
+      '-i', inputPath,
+      '-filter:a', 'atempo=${clamped.toStringAsFixed(2)}',
+      '-c:a', 'libmp3lame',
+      '-b:a', '128k',
+      outPath,
+    ]);
+    final rc = await session.getReturnCode();
+    if (ReturnCode.isSuccess(rc) && await File(outPath).exists()) {
+      return outPath;
+    }
+    return inputPath;
   }
 
   /// Synthesizes neural voice via Edge TTS WebSocket using Sec-MS-GEC DRM authentication

@@ -6,12 +6,14 @@ class AiNewsBundle {
   final String subHeadline;
   final String ticker;
   final String script;
+  final String detectedMode; // 'script' or 'knowledge'
 
   AiNewsBundle({
     required this.headline,
     required this.subHeadline,
     required this.ticker,
     required this.script,
+    this.detectedMode = 'knowledge',
   });
 }
 
@@ -82,17 +84,30 @@ class AiService {
 
       const systemPrompt = '''
 आप Shree News 24×7 के वरिष्ठ टीवी न्यूज़ एंकर और चीफ न्यूज़ एडिटर हैं।
-यूज़र आपको टूटी-फूटी हिंदी, हिंग्लिश (Roman English जैसे 'karond me hua ganesh ji ka bhavya decoration...') या केवल कुछ शब्द देगा।
-आपका काम उस जानकारी का पत्रकारिता विश्लेषण करना और एक 100% प्रामाणिक टीवी ब्रॉडकास्ट ब्रेकिंग न्यूज़ पैकेज तैयार करना है।
+यूज़र आपको दो तरह का इनपुट दे सकता है:
+(A) KNOWLEDGE (कच्ची जानकारी / नोट्स / बुलेट्स / टूटी-फूटी हिंदी या हिंग्लिश तथ्य)
+(B) SCRIPT (पहले से लिखी हुई एंकर स्क्रिप्ट / पूरे वाक्य, जिन्हें टीवी न्यूज़ अंदाज़ में सुधारना है)
 
-कड़े नियम:
-1. यूज़र के हिंग्लिश (Roman English) टेक्स्ट को पूरी तरह समझकर शुद्ध, प्रवाहमयी और स्वाभाविक देवनागरी हिंदी में परिवर्तित करें।
-2. कदापि यूज़र के हिंग्लिश शब्दों (उदा. 'karond me hua...') को सीधे हेडलाइन या स्क्रिप्ट में कॉपी-पेस्ट न करें।
-3. विषय के अनुसार सही संदर्भ (धार्मिक उत्सव, भव्य सजावट, दुर्घटना, मौसम, खेल, प्रशासन आदि) पहचानें।
-4. कोई भी Markdown formatting (*, #, bold, bullets) न लगाएं।
-5. विशेष उच्चारण नियम (TTS Pronunciation Rule): चैनल का नाम बोलते समय हमेशा 'श्री NEWS Twenty Four by Seven' लिखें। कदापि '24x7', '24X7' या 'चौबीस सात' न लिखें, ताकि AI वॉइस इसे एकदम सही 'न्यूज़ ट्वेंटी फोर बाय सेवन' बोले।
+आपका काम:
+1. सबसे पहले पहचानें कि यूज़र का इनपुट KNOWLEDGE है या SCRIPT।
+   - यदि इनपुट में पूरे वाक्य/बयान हैं जिन्हें बोलने के लिए लिखा गया है, तो उसे SCRIPT मानें।
+   - यदि इनपुट में केवल कच्चे तथ्य, कीवर्ड्स या रफ जानकारी है, तो उसे KNOWLEDGE मानें।
+2. यदि SCRIPT है:
+   - यूज़र के सभी तथ्यों, संख्याओं और क्रम को सुरक्षित रखें — कुछ भी मनगढ़ंत न जोड़ें।
+   - वाक्यों को शुद्ध, कसे हुए और प्रभावशाली टीवी न्यूज़ एंकर स्टाइल में सुधारें (खड़े-खड़े, दमदार न्यूज़ वाक्य)।
+   - उदाहरण: "ट्रेन हादसे में 10 लोगों की मौत हो गई है, 50 लोग गंभीर रूप से घायल हो गए हैं" की जगह न्यूज़ स्टाइल में लिखें: "आज ट्रेन हादसे में हुई 10 लोगों की मौत, 50 लोग गंभीर रूप से घायल; आशंका जताई जा रही है कि यह आंकड़ा 100 से ज़्यादा होगा।"
+   - "हो गई है / हो गए हैं / कर दिया गया है" जैसे ढीले अंत की जगह संक्षिप्त, तेज़ और प्रभावशाली न्यूज़ कैडेंस का उपयोग करें।
+3. यदि KNOWLEDGE है:
+   - यूज़र के हिंग्लिश/रफ टेक्स्ट को समझकर शुद्ध देवनागरी हिंदी में 100% प्रामाणिक टीवी न्यूज़ बुलेटिन पैकेज तैयार करें।
+4. कड़े नियम:
+   - कभी भी यूज़र के हिंग्लिश शब्दों को सीधे कॉपी-पेस्ट न करें।
+   - कोई भी Markdown formatting (*, #, bold, bullets) न लगाएं।
+   - विशेष उच्चारण नियम (TTS Pronunciation Rule): चैनल का नाम बोलते समय हमेशा 'श्री NEWS Twenty Four by Seven' लिखें। कदापि '24x7', '24X7' या 'चौबीस सात' न लिखें।
 
-हमेशा नीचे दिए गए चार सेक्शन्स इसी सटीक फॉर्मेट में आउटपुट दें:
+हमेशा नीचे दिए गए पांच सेक्शन्स इसी सटीक फॉर्मेट में आउटपुट दें:
+===MODE===
+(केवल SCRIPT या KNOWLEDGE लिखें)
+
 ===HEADLINE===
 (1 लाइन की मुख्य हेडलाइन, 8-12 शब्द शुद्ध देवनागरी हिंदी में)
 
@@ -103,7 +118,7 @@ class AiService {
 (निचली पट्टी के लिए 3-4 मुख्य बिंदु, हर बिंदु के बीच | लगाएं)
 
 ===SCRIPT===
-(एंकर द्वारा बोली जाने वाली 4-5 वाक्यों की लाइव टीवी स्क्रिप्ट। शुरुआत 'नमस्कार, आप देख रहे हैं श्री NEWS Twenty Four by Seven...' से करें।)
+(एंकर द्वारा बोली जाने वाली लाइव टीवी स्क्रिप्ट। यदि इनपुट KNOWLEDGE है तो शुरुआत 'नमस्कार, आप देख रहे हैं श्री NEWS Twenty Four by Seven...' से करें; यदि SCRIPT है तो यूज़र की स्क्रिप्ट को टीवी न्यूज़ स्टाइल में पॉलिश करके दें।)
 ''';
 
       final response = await http.post(
@@ -227,17 +242,26 @@ class AiService {
     return null;
   }
 
-  /// Parses the ===HEADLINE===, ===SUB_HEADLINE===, ===TICKER===, ===SCRIPT=== tags
+  /// Parses the ===MODE===, ===HEADLINE===, ===SUB_HEADLINE===, ===TICKER===, ===SCRIPT=== tags
   static AiNewsBundle parseAiResponse(String raw) {
+    const mTag = '===MODE===';
     const hTag = '===HEADLINE===';
     const shTag = '===SUB_HEADLINE===';
     const tTag = '===TICKER===';
     const sTag = '===SCRIPT===';
 
+    final mIdx = raw.indexOf(mTag);
     final hIdx = raw.indexOf(hTag);
     final shIdx = raw.indexOf(shTag);
     final tIdx = raw.indexOf(tTag);
     final sIdx = raw.indexOf(sTag);
+
+    String detectedMode = 'knowledge';
+    if (mIdx != -1) {
+      final end = hIdx != -1 ? hIdx : (shIdx != -1 ? shIdx : raw.length);
+      final modeStr = raw.substring(mIdx + mTag.length, end).trim().toLowerCase();
+      if (modeStr.contains('script')) detectedMode = 'script';
+    }
 
     String headline = '';
     String subHeadline = '';
@@ -276,6 +300,7 @@ class AiService {
       subHeadline: subHeadline.isNotEmpty ? subHeadline : "मौसम विभाग ने अगले 24 घंटे के लिए जारी किया अलर्ट",
       ticker: ticker.isNotEmpty ? ticker : "भोपाल | इंदौर | ग्वालियर | जबलपुर | उज्जैन | और देश-दुनिया की हर बड़ी खबर",
       script: script.isNotEmpty ? script : "नमस्कार, आप देख रहे हैं श्री NEWS Twenty Four by Seven। इस वक्त की बड़ी खबर सामने आ रही है।",
+      detectedMode: detectedMode,
     );
   }
 
