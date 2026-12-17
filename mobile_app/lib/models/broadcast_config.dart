@@ -6,11 +6,14 @@ class NewsVoice {
 }
 
 const List<NewsVoice> kNewsVoices = [
-  NewsVoice(id: 'hi-IN-MadhurNeural', name: '★ Madhur (Hindi Male - Classic News Anchor)', lang: 'Hindi'),
-  NewsVoice(id: 'hi-IN-SwaraNeural', name: '★ Swara (Hindi Female - Classic News Anchor)', lang: 'Hindi'),
+  NewsVoice(id: 'fish:015e4f0be89c4c7b834ac30876597fc0', name: '🐟 Viraj (Fish Male - Authoritative Hindi Anchor)', lang: 'Hindi / Fish'),
+  NewsVoice(id: 'fish:6cda55186a3a4c92ae612a78ec8d611e', name: '🐟 Nisha (Fish Female - Studio Hindi Announcer)', lang: 'Hindi / Fish'),
+  NewsVoice(id: 'fish:default', name: '🐟 Fish Audio (Default Studio Voice + Emotions)', lang: 'Hindi / AI'),
+  NewsVoice(id: 'hi-IN-MadhurNeural', name: '★ Madhur (Edge Hindi Male - Fast Anchor)', lang: 'Hindi'),
+  NewsVoice(id: 'hi-IN-SwaraNeural', name: '★ Swara (Edge Hindi Female - Fast Anchor)', lang: 'Hindi'),
+  NewsVoice(id: 'google-hi', name: '★ Google Studio (Hindi Female - Smooth & Clear)', lang: 'Hindi'),
   NewsVoice(id: 'en-US-AndrewMultilingualNeural', name: '★ Andrew (Deep Male News Broadcaster)', lang: 'Hindi / English'),
   NewsVoice(id: 'en-US-AvaMultilingualNeural', name: '★ Ava (Prime-time Female Anchor)', lang: 'Hindi / English'),
-  NewsVoice(id: 'google-hi', name: '★ Google Studio (Hindi Female - Smooth & Clear)', lang: 'Hindi'),
   NewsVoice(id: 'en-US-BrianMultilingualNeural', name: 'Brian (Authoritative TV Anchor)', lang: 'Hindi / English'),
   NewsVoice(id: 'en-US-EmmaMultilingualNeural', name: 'Emma (Crisp Studio Anchor)', lang: 'Hindi / English'),
   NewsVoice(id: 'en-IN-PrabhatNeural', name: 'Prabhat (Indian English Male Anchor)', lang: 'Indian English'),

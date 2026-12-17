@@ -112,6 +112,23 @@ class OverlayRendererService {
     }
   }
 
+  /// Returns true if [config.subHeadline] overflows the sub-headline bar and should scroll.
+  static bool shouldScrollSubHeadline(BroadcastConfig config) {
+    final text = config.subHeadline.trim();
+    if (text.isEmpty) return false;
+    final isVertical = config.aspectRatio == "9:16";
+    final double fontSize = isVertical ? 34.0 : 38.0;
+    final double maxBoxW = isVertical ? 870.0 : 1280.0;
+    final painter = TextPainter(
+      text: TextSpan(
+        text: text,
+        style: TextStyle(fontSize: fontSize, fontWeight: FontWeight.w800, fontFamily: 'Hind'),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    return painter.width > maxBoxW;
+  }
+
   /// Pure 100% Dynamic Broadcast Overlay Renderer
   /// Zero pre-rendered static plates. Everything is responsive to user toggles!
   static Future<String> generateOverlay({
@@ -120,6 +137,7 @@ class OverlayRendererService {
     required int targetHeight,
     String? customLogoPath,
     bool renderTickerText = true,
+    bool renderSubHeadlineText = true,
   }) async {
     final isVertical = config.aspectRatio == "9:16";
     final double baseWidth = isVertical ? 941.0 : 1920.0;
@@ -200,10 +218,11 @@ class OverlayRendererService {
         }
       }
 
-      // 4. Location Pin Tag
+      // 4. Location Pin Tag (never overlap Top Bar when footage is full-screen)
       if (config.enableLocation && config.locationText.trim().isNotEmpty) {
         final locX = (layout.x + 8.0) * scaleX;
-        final locY = (layout.y + 10.0) * scaleY;
+        final minLocY = config.enableTopBar ? 158.0 : 10.0;
+        final locY = math.max(layout.y + 10.0, minLocY) * scaleY;
         _drawLocationTag(
           canvas: canvas,
           scaleX: scaleX,
@@ -223,6 +242,7 @@ class OverlayRendererService {
         brkTop: brkTop,
         headlineText: config.headlineText,
         subHeadlineText: config.subHeadline,
+        renderSubHeadlineText: renderSubHeadlineText,
       );
 
       // 6. Bottom Ticker & Date/Time
@@ -300,6 +320,7 @@ class OverlayRendererService {
         brkTop: brkTop,
         headlineText: config.headlineText,
         subHeadlineText: config.subHeadline,
+        renderSubHeadlineText: renderSubHeadlineText,
       );
 
       // 4. Portrait Bottom Ticker & Date/Time
@@ -347,7 +368,7 @@ class OverlayRendererService {
     ui.Image? globeImg,
     ui.Image? highwayImg,
   }) {
-    // Top Bar shadow/gradient base
+    // Solid White Top Bar matching index.html (#header: #ffffff -> #f4f4f4 + 5px #c4121f border)
     canvas.drawRect(
       ui.Rect.fromLTWH(0, 0, 1920 * scaleX, 148 * scaleY),
       ui.Paint()
@@ -355,137 +376,151 @@ class OverlayRendererService {
           ui.Offset(0, 0),
           ui.Offset(0, 148 * scaleY),
           [
-            const Color(0xDD000000),
-            const Color(0x66000000),
-            const Color(0x00000000),
+            const Color(0xFFFFFFFF),
+            const Color(0xFFF4F4F4),
           ],
-          const [0.0, 0.5, 1.0],
+          const [0.0, 1.0],
+        ),
+    );
+    canvas.drawRect(
+      ui.Rect.fromLTWH(0, 143 * scaleY, 1920 * scaleX, 5 * scaleY),
+      ui.Paint()..color = const Color(0xFFC4121F),
+    );
+
+    // #banner: left:28 top:22 width:580 height:104 rounded yellow gradient + red left polygon
+    canvas.drawRRect(
+      ui.RRect.fromRectAndRadius(
+        ui.Rect.fromLTWH(28 * scaleX, 22 * scaleY, 580 * scaleX, 104 * scaleY),
+        ui.Radius.circular(10 * scaleX),
+      ),
+      ui.Paint()
+        ..shader = ui.Gradient.linear(
+          ui.Offset(28 * scaleX, 22 * scaleY),
+          ui.Offset(28 * scaleX, 126 * scaleY),
+          [const Color(0xFFFFF27A), const Color(0xFFFFD21F), const Color(0xFFFFB000)],
+          const [0.0, 0.4, 1.0],
         ),
     );
 
-    // Left Title Box: "आज की बड़ी खबर"
+    canvas.save();
+    canvas.clipRRect(
+      ui.RRect.fromRectAndRadius(
+        ui.Rect.fromLTWH(28 * scaleX, 22 * scaleY, 580 * scaleX, 104 * scaleY),
+        ui.Radius.circular(10 * scaleX),
+      ),
+    );
     final pathRed = ui.Path()
       ..moveTo(28 * scaleX, 22 * scaleY)
-      ..lineTo(240 * scaleX, 22 * scaleY)
-      ..lineTo(210 * scaleX, 118 * scaleY)
-      ..lineTo(28 * scaleX, 118 * scaleY)
+      ..lineTo(288 * scaleX, 22 * scaleY)
+      ..lineTo(303 * scaleX, 74 * scaleY)
+      ..lineTo(285 * scaleX, 126 * scaleY)
+      ..lineTo(28 * scaleX, 126 * scaleY)
       ..close();
     canvas.drawPath(
       pathRed,
       ui.Paint()
         ..shader = ui.Gradient.linear(
           ui.Offset(28 * scaleX, 22 * scaleY),
-          ui.Offset(240 * scaleX, 118 * scaleY),
-          [const Color(0xFFD30202), const Color(0xFF8B0000)],
-          const [0.0, 1.0],
+          ui.Offset(303 * scaleX, 126 * scaleY),
+          [const Color(0xFFF2131F), const Color(0xFFC30D18), const Color(0xFF960812)],
+          const [0.0, 0.55, 1.0],
         ),
     );
+    canvas.restore();
 
-    final pathYellow = ui.Path()
-      ..moveTo(240 * scaleX, 22 * scaleY)
-      ..lineTo(560 * scaleX, 22 * scaleY)
-      ..lineTo(530 * scaleX, 118 * scaleY)
-      ..lineTo(210 * scaleX, 118 * scaleY)
-      ..close();
-    canvas.drawPath(
-      pathYellow,
-      ui.Paint()
-        ..shader = ui.Gradient.linear(
-          ui.Offset(240 * scaleX, 22 * scaleY),
-          ui.Offset(560 * scaleX, 118 * scaleY),
-          [const Color(0xFFFFEB3B), const Color(0xFFFBC02D)],
-          const [0.0, 1.0],
-        ),
-    );
-
-    _paintText(
+    _paintCenteredText(
       canvas: canvas,
       text: "आज की",
-      offset: ui.Offset(50 * scaleX, 42 * scaleY),
-      style: TextStyle(color: Colors.white, fontSize: 44 * scaleY, fontWeight: FontWeight.w900, fontFamily: 'Hind'),
+      rect: ui.Rect.fromLTWH(28 * scaleX, 22 * scaleY, 260 * scaleX, 104 * scaleY),
+      style: TextStyle(
+        color: Colors.white,
+        fontSize: 54 * scaleY,
+        fontWeight: FontWeight.w900,
+        fontFamily: 'Hind',
+        shadows: const [Shadow(color: Color(0x73000000), offset: Offset(0, 3), blurRadius: 3)],
+      ),
     );
-    _paintText(
+    _paintCenteredText(
       canvas: canvas,
       text: "बड़ी खबर",
-      offset: ui.Offset(260 * scaleX, 42 * scaleY),
-      style: TextStyle(color: Colors.black, fontSize: 44 * scaleY, fontWeight: FontWeight.w900, fontFamily: 'Hind'),
+      rect: ui.Rect.fromLTWH(300 * scaleX, 22 * scaleY, 308 * scaleX, 104 * scaleY),
+      style: TextStyle(color: const Color(0xFF120606), fontSize: 54 * scaleY, fontWeight: FontWeight.w900, fontFamily: 'Hind'),
     );
 
-    // 3 Cards
-    final cards = [
-      {'img': palaceImg, 'line1': 'प्रदेश की हर खबर', 'line2': 'सबसे पहले'},
-      {'img': globeImg, 'line1': 'देश-दुनिया की', 'line2': 'ताजा अपडेट'},
-      {'img': highwayImg, 'line1': 'आपके शहर की', 'line2': 'हर छोटी-बड़ी खबर'},
+    // 3 Header Cards matching exact index.html layout
+    final cardSpecs = [
+      {'img': palaceImg, 'x': 618.0, 'w': 334.0, 'padL': 140.0, 'thumbW': 120.0, 'circle': false, 'line1': 'प्रदेश की हर खबर', 'line2': 'सबसे पहले'},
+      {'img': globeImg, 'x': 958.0, 'w': 294.0, 'padL': 116.0, 'thumbW': 88.0, 'circle': true, 'line1': 'देश-दुनिया की', 'line2': 'ताजा अपडेट'},
+      {'img': highwayImg, 'x': 1258.0, 'w': 350.0, 'padL': 140.0, 'thumbW': 120.0, 'circle': false, 'line1': 'आपके शहर की', 'line2': 'हर छोटी-बड़ी खबर'},
     ];
 
-    for (int i = 0; i < 3; i++) {
-      final cardX = (580 + i * 350) * scaleX;
-      final cardY = 22 * scaleY;
-      final cardW = 330 * scaleX;
-      final cardH = 96 * scaleY;
+    for (final spec in cardSpecs) {
+      final cardX = (spec['x'] as double) * scaleX;
+      final cardY = 24.0 * scaleY;
+      final cardW = (spec['w'] as double) * scaleX;
+      final cardH = 100.0 * scaleY;
+      final padL = (spec['padL'] as double) * scaleX;
+      final thumbW = (spec['thumbW'] as double) * scaleX;
+      final isCircle = spec['circle'] as bool;
 
-      // Card Background
-      canvas.drawRRect(
-        ui.RRect.fromRectAndRadius(ui.Rect.fromLTWH(cardX, cardY, cardW, cardH), ui.Radius.circular(8 * scaleX)),
-        ui.Paint()..color = Colors.white,
-      );
-      canvas.drawRRect(
-        ui.RRect.fromRectAndRadius(ui.Rect.fromLTWH(cardX, cardY, cardW, cardH), ui.Radius.circular(8 * scaleX)),
+      // Card Gradient Background
+      canvas.drawRect(
+        ui.Rect.fromLTWH(cardX, cardY, cardW, cardH),
         ui.Paint()
-          ..style = ui.PaintingStyle.stroke
-          ..strokeWidth = 1.5 * scaleX
-          ..color = const Color(0xFFE0E0E0),
+          ..shader = ui.Gradient.linear(
+            ui.Offset(cardX, cardY),
+            ui.Offset(cardX, cardY + cardH),
+            [const Color(0xFFFFFFFF), const Color(0xFFF0F0F0)],
+            const [0.0, 1.0],
+          ),
+      );
+      // 4px Red Left Border (#c4121f)
+      canvas.drawRect(
+        ui.Rect.fromLTWH(cardX, cardY, 4 * scaleX, cardH),
+        ui.Paint()..color = const Color(0xFFC4121F),
       );
 
       // Card Thumbnail
-      final cImg = cards[i]['img'] as ui.Image?;
+      final cImg = spec['img'] as ui.Image?;
       if (cImg != null) {
+        final tRect = ui.Rect.fromLTWH(cardX + 12 * scaleX, cardY + 6 * scaleY, thumbW, 88 * scaleY);
+        canvas.save();
+        if (isCircle) {
+          canvas.clipPath(ui.Path()..addOval(tRect));
+        } else {
+          canvas.clipRRect(ui.RRect.fromRectAndRadius(tRect, ui.Radius.circular(4 * scaleX)));
+        }
         canvas.drawImageRect(
           cImg,
           ui.Rect.fromLTWH(0, 0, cImg.width.toDouble(), cImg.height.toDouble()),
-          ui.Rect.fromLTWH(cardX + 8 * scaleX, cardY + 8 * scaleY, 80 * scaleX, 80 * scaleY),
+          tRect,
           ui.Paint(),
         );
+        canvas.restore();
       }
 
       // Card Text
       _paintText(
         canvas: canvas,
-        text: cards[i]['line1'] as String,
-        offset: ui.Offset(cardX + 96 * scaleX, cardY + 16 * scaleY),
-        style: TextStyle(color: const Color(0xFF222222), fontSize: 18 * scaleY, fontWeight: FontWeight.w600, fontFamily: 'Hind'),
+        text: spec['line1'] as String,
+        offset: ui.Offset(cardX + padL, cardY + 14 * scaleY),
+        style: TextStyle(color: const Color(0xFF1C1C1C), fontSize: 22 * scaleY, fontWeight: FontWeight.w600, fontFamily: 'Hind'),
       );
       _paintText(
         canvas: canvas,
-        text: cards[i]['line2'] as String,
-        offset: ui.Offset(cardX + 96 * scaleX, cardY + 48 * scaleY),
-        style: TextStyle(color: const Color(0xFFCF1620), fontSize: 20 * scaleY, fontWeight: FontWeight.w800, fontFamily: 'Hind'),
+        text: spec['line2'] as String,
+        offset: ui.Offset(cardX + padL, cardY + 48 * scaleY),
+        style: TextStyle(color: const Color(0xFFC4121F), fontSize: 25 * scaleY, fontWeight: FontWeight.w800, fontFamily: 'Hind'),
       );
     }
 
-    // Top Right Channel Logo Card
-    final logoCardX = 1650 * scaleX;
-    final logoCardY = 16 * scaleY;
-    final logoCardW = 240 * scaleX;
-    final logoCardH = 105 * scaleY;
-
-    canvas.drawRRect(
-      ui.RRect.fromRectAndRadius(ui.Rect.fromLTWH(logoCardX, logoCardY, logoCardW, logoCardH), ui.Radius.circular(12 * scaleX)),
-      ui.Paint()..color = Colors.white,
-    );
-    canvas.drawRRect(
-      ui.RRect.fromRectAndRadius(ui.Rect.fromLTWH(logoCardX, logoCardY, logoCardW, logoCardH), ui.Radius.circular(12 * scaleX)),
-      ui.Paint()
-        ..style = ui.PaintingStyle.stroke
-        ..strokeWidth = 2 * scaleX
-        ..color = const Color(0xFFFFD54F),
-    );
-
+    // Top Right Channel Logo (#logo: left:1625, top:0, w:295, h:172)
     if (logoImg != null) {
+      final logoRect = ui.Rect.fromLTWH(1625 * scaleX, 0, 295 * scaleX, 172 * scaleY);
       canvas.drawImageRect(
         logoImg,
         ui.Rect.fromLTWH(0, 0, logoImg.width.toDouble(), logoImg.height.toDouble()),
-        ui.Rect.fromLTWH(logoCardX + 10 * scaleX, logoCardY + 8 * scaleY, logoCardW - 20 * scaleX, logoCardH - 16 * scaleY),
+        logoRect,
         ui.Paint(),
       );
     }
@@ -831,6 +866,7 @@ class OverlayRendererService {
     required double brkTop,
     required String headlineText,
     required String subHeadlineText,
+    bool renderSubHeadlineText = true,
   }) {
     final double bandY = brkTop * scaleY;
 
@@ -971,171 +1007,235 @@ class OverlayRendererService {
           ),
       );
 
-      // Sub-Headline Text
-      final subText = subHeadlineText.trim().isNotEmpty ? subHeadlineText.trim() : "मौसम विभाग ने अगले 24 घंटे के लिए जारी किया अलर्ट";
-      final subPainter = TextPainter(
-        text: TextSpan(
-          text: subText,
-          style: TextStyle(
-            color: const Color(0xFF111111),
-            fontSize: 34 * scaleY,
-            fontWeight: FontWeight.w700,
-            fontFamily: 'Hind',
+      // Sub-Headline Text (skipped when scrolling via FFmpeg)
+      if (renderSubHeadlineText) {
+        final subText = subHeadlineText.trim().isNotEmpty ? subHeadlineText.trim() : "मौसम विभाग ने अगले 24 घंटे के लिए जारी किया अलर्ट";
+        final subPainter = TextPainter(
+          text: TextSpan(
+            text: subText,
+            style: TextStyle(
+              color: const Color(0xFF111111),
+              fontSize: 34 * scaleY,
+              fontWeight: FontWeight.w700,
+              fontFamily: 'Hind',
+            ),
           ),
-        ),
-        textDirection: TextDirection.ltr,
-        maxLines: 1,
-        ellipsis: '...',
-      );
-      subPainter.layout(maxWidth: totalW - 64 * scaleX);
-      subPainter.paint(canvas, ui.Offset(32 * scaleX, bandY + redBarH + 24 * scaleY));
+          textDirection: TextDirection.ltr,
+          maxLines: 1,
+          ellipsis: '...',
+        );
+        subPainter.layout(maxWidth: totalW - 64 * scaleX);
+        subPainter.paint(canvas, ui.Offset(32 * scaleX, bandY + redBarH + 24 * scaleY));
+      }
     } else {
       // -----------------------------------------------------------------------
-      // 16:9 LANDSCAPE BREAKING NEWS BAND (1920x1080 Canvas)
+      // 16:9 LANDSCAPE BREAKING NEWS BAND (1920x1080 Canvas) - EXACT index.html 1:1
       // -----------------------------------------------------------------------
       final double totalW = 1920.0 * scaleX;
-      final double chevW = 440.0 * scaleX;
-      final double redBarH = 105 * scaleY;
-      final double whiteBarH = 75 * scaleY;
+      final double bandH = 183.0 * scaleY;
 
-      // 1. Red Headline Bar
-      final redRect = ui.Rect.fromLTWH(chevW - 40 * scaleX, bandY, totalW - (chevW - 40 * scaleX), redBarH);
+      // 1. Main Red Band (#brk)
+      final brkRect = ui.Rect.fromLTWH(0, bandY, totalW, bandH);
       canvas.drawRect(
-        redRect,
-        ui.Paint()
-          ..shader = ui.Gradient.linear(
-            ui.Offset(redRect.left, bandY),
-            ui.Offset(redRect.left, bandY + redBarH),
-            [const Color(0xFFE60000), const Color(0xFFBA0000), const Color(0xFF7A0000)],
-            const [0.0, 0.5, 1.0],
-          ),
-      );
-
-      // Top Highlight
-      canvas.drawLine(
-        ui.Offset(redRect.left, bandY),
-        ui.Offset(totalW, bandY),
-        ui.Paint()..color = const Color(0xFFFF8A90)..strokeWidth = 2 * scaleY,
-      );
-
-      // 2. White Sub-Headline Bar
-      final whiteRect = ui.Rect.fromLTWH(chevW - 40 * scaleX, bandY + redBarH, totalW - (chevW - 40 * scaleX), whiteBarH);
-      canvas.drawRect(
-        whiteRect,
-        ui.Paint()
-          ..shader = ui.Gradient.linear(
-            ui.Offset(whiteRect.left, bandY + redBarH),
-            ui.Offset(whiteRect.left, bandY + redBarH + whiteBarH),
-            [const Color(0xFFFFFFFF), const Color(0xFFEBEBEB)],
-            const [0.0, 1.0],
-          ),
-      );
-
-      // 3. 3D Golden & Red Chevron Badge
-      final chevPathOuter = ui.Path()
-        ..moveTo(0, bandY)
-        ..lineTo(chevW - 70 * scaleX, bandY)
-        ..lineTo(chevW, bandY + 90 * scaleY)
-        ..lineTo(chevW - 70 * scaleX, bandY + 180 * scaleY)
-        ..lineTo(0, bandY + 180 * scaleY)
-        ..close();
-      canvas.drawPath(
-        chevPathOuter,
+        brkRect,
         ui.Paint()
           ..shader = ui.Gradient.linear(
             ui.Offset(0, bandY),
-            ui.Offset(chevW, bandY + 180 * scaleY),
-            [const Color(0xFFFFEB3B), const Color(0xFFFFA000), const Color(0xFFE65100)],
-            const [0.0, 0.5, 1.0],
+            ui.Offset(totalW, bandY),
+            [
+              const Color(0xFFE30101),
+              const Color(0xFFE30101),
+              const Color(0xFFC80300),
+              const Color(0xFFA50100),
+              const Color(0xFF960101),
+              const Color(0xFF900100),
+              const Color(0xFF8C0100),
+            ],
+            const [0.0, 0.26, 0.34, 0.42, 0.52, 0.70, 1.0],
           ),
       );
 
-      final chevPathInner = ui.Path()
-        ..moveTo(0, bandY + 8 * scaleY)
-        ..lineTo(chevW - 85 * scaleX, bandY + 8 * scaleY)
-        ..lineTo(chevW - 20 * scaleX, bandY + 90 * scaleY)
-        ..lineTo(chevW - 85 * scaleX, bandY + 172 * scaleY)
-        ..lineTo(0, bandY + 172 * scaleY)
-        ..close();
-      canvas.drawPath(
-        chevPathInner,
+      // Top 3px gold highlight line (#brk:before)
+      canvas.drawRect(
+        ui.Rect.fromLTWH(0, bandY, totalW * 0.60, 3 * scaleY),
         ui.Paint()
           ..shader = ui.Gradient.linear(
-            ui.Offset(0, bandY + 8 * scaleY),
-            ui.Offset(chevW, bandY + 172 * scaleY),
-            [const Color(0xFFD30202), const Color(0xFF900000), const Color(0xFF5A0000)],
-            const [0.0, 0.5, 1.0],
+            ui.Offset(0, bandY),
+            ui.Offset(totalW * 0.60, bandY),
+            [const Color(0xFFF9B61E), const Color(0xFFF9B61E), const Color(0x00F9B61E)],
+            const [0.0, 0.58, 1.0],
           ),
       );
 
-      // Text: BREAKING
-      _paintText(
+      // 2. White/Silver Slanted Sub-Headline Bar (#sub: left:480, top:110, w:1440, h:70)
+      final subX = 480.0 * scaleX;
+      final subY = bandY + 110.0 * scaleY;
+      final subW = 1440.0 * scaleX;
+      final subH = 70.0 * scaleY;
+      final subPath = ui.Path()
+        ..moveTo(subX + 54 * scaleX, subY)
+        ..lineTo(totalW, subY)
+        ..lineTo(totalW, subY + subH)
+        ..lineTo(subX + 12 * scaleX, subY + subH)
+        ..close();
+      canvas.drawPath(
+        subPath,
+        ui.Paint()
+          ..shader = ui.Gradient.linear(
+            ui.Offset(subX, subY),
+            ui.Offset(totalW, subY),
+            [
+              const Color(0xFFB3B1B1),
+              const Color(0xFFD6D4D4),
+              const Color(0xFFF0F0EF),
+              const Color(0xFFE2E3E3),
+              const Color(0xFFD5D5D5),
+            ],
+            const [0.0, 0.08, 0.36, 0.85, 1.0],
+          ),
+      );
+
+      // 3. Silver bottom-left corner (#lc) & Diagonal Bronze Ribbon (#band)
+      final lcPath = ui.Path()
+        ..moveTo(0, bandY + 40 * scaleY)
+        ..lineTo(62 * scaleX, bandY + 180 * scaleY)
+        ..lineTo(0, bandY + 180 * scaleY)
+        ..close();
+      canvas.drawPath(lcPath, ui.Paint()..color = const Color(0xFFD7D6D6));
+
+      final bandPath = ui.Path()
+        ..moveTo(0, bandY + 40 * scaleY)
+        ..lineTo(22 * scaleX, bandY + 3 * scaleY)
+        ..lineTo(108 * scaleX, bandY + 180 * scaleY)
+        ..lineTo(62 * scaleX, bandY + 180 * scaleY)
+        ..close();
+      canvas.drawPath(
+        bandPath,
+        ui.Paint()
+          ..shader = ui.Gradient.linear(
+            ui.Offset(0, bandY),
+            ui.Offset(0, bandY + 180 * scaleY),
+            [const Color(0xFFB0906F), const Color(0xFF7C3304), const Color(0xFF5E0E04), const Color(0xFF490101)],
+            const [0.0, 0.36, 0.60, 1.0],
+          ),
+      );
+
+      // 4. Outer Gold Hexagon (#hexo: 22,3 -> 425,3 -> 472,97 -> 428,180 -> 108,180)
+      final hexoPath = ui.Path()
+        ..moveTo(22 * scaleX, bandY + 3 * scaleY)
+        ..lineTo(425 * scaleX, bandY + 3 * scaleY)
+        ..lineTo(472 * scaleX, bandY + 97 * scaleY)
+        ..lineTo(428 * scaleX, bandY + 180 * scaleY)
+        ..lineTo(108 * scaleX, bandY + 180 * scaleY)
+        ..close();
+      canvas.drawPath(
+        hexoPath,
+        ui.Paint()
+          ..shader = ui.Gradient.linear(
+            ui.Offset(0, bandY),
+            ui.Offset(0, bandY + 180 * scaleY),
+            [const Color(0xFFFFC933), const Color(0xFFF9B020), const Color(0xFFD9700E)],
+            const [0.0, 0.60, 1.0],
+          ),
+      );
+
+      // 5. Inner Red Hexagon (#hexi: 31,7 -> 421,7 -> 464,97 -> 424,176 -> 112,176)
+      final hexiPath = ui.Path()
+        ..moveTo(31 * scaleX, bandY + 7 * scaleY)
+        ..lineTo(421 * scaleX, bandY + 7 * scaleY)
+        ..lineTo(464 * scaleX, bandY + 97 * scaleY)
+        ..lineTo(424 * scaleX, bandY + 176 * scaleY)
+        ..lineTo(112 * scaleX, bandY + 176 * scaleY)
+        ..close();
+      canvas.drawPath(
+        hexiPath,
+        ui.Paint()
+          ..shader = ui.Gradient.linear(
+            ui.Offset(0, bandY + 7 * scaleY),
+            ui.Offset(0, bandY + 176 * scaleY),
+            [const Color(0xFF650100), const Color(0xFF7A0000), const Color(0xFFA00200), const Color(0xFF8C0100)],
+            const [0.0, 0.14, 0.44, 1.0],
+          ),
+      );
+
+      // 6. Detached Gold Chevron Arrow (#gold: 465,3 -> 492,3 -> 542,97 -> 492,180 -> 465,180 -> 515,97)
+      final goldPath = ui.Path()
+        ..moveTo(465 * scaleX, bandY + 3 * scaleY)
+        ..lineTo(492 * scaleX, bandY + 3 * scaleY)
+        ..lineTo(542 * scaleX, bandY + 97 * scaleY)
+        ..lineTo(492 * scaleX, bandY + 180 * scaleY)
+        ..lineTo(465 * scaleX, bandY + 180 * scaleY)
+        ..lineTo(515 * scaleX, bandY + 97 * scaleY)
+        ..close();
+      canvas.drawPath(
+        goldPath,
+        ui.Paint()
+          ..shader = ui.Gradient.linear(
+            ui.Offset(465 * scaleX, bandY),
+            ui.Offset(465 * scaleX, bandY + 180 * scaleY),
+            [const Color(0xFFFCC132), const Color(0xFFFFD24A), const Color(0xFFF9A510)],
+            const [0.0, 0.50, 1.0],
+          ),
+      );
+
+      // BREAKING + NEWS text centered cleanly inside #hexi
+      _paintCenteredText(
         canvas: canvas,
         text: "BREAKING",
-        offset: ui.Offset(45 * scaleX, bandY + 22 * scaleY),
+        rect: ui.Rect.fromLTWH(55 * scaleX, bandY + 14 * scaleY, 370 * scaleX, 72 * scaleY),
         style: TextStyle(
           color: Colors.white,
-          fontSize: 58 * scaleY,
+          fontSize: 60 * scaleY,
           fontWeight: FontWeight.w900,
           fontFamily: 'Hind',
-          letterSpacing: 2 * scaleX,
-          shadows: const [Shadow(color: Color(0xAA000000), offset: Offset(0, 4), blurRadius: 6)],
+          letterSpacing: 1.5 * scaleX,
+          shadows: const [Shadow(color: Color(0xAA000000), offset: Offset(0, 3), blurRadius: 4)],
         ),
       );
-
-      // Text: NEWS
-      _paintText(
+      _paintCenteredText(
         canvas: canvas,
         text: "NEWS",
-        offset: ui.Offset(78 * scaleX, bandY + 92 * scaleY),
+        rect: ui.Rect.fromLTWH(95 * scaleX, bandY + 86 * scaleY, 330 * scaleX, 84 * scaleY),
         style: TextStyle(
-          color: const Color(0xFFFFD54F),
-          fontSize: 78 * scaleY,
+          color: const Color(0xFFFFE04A),
+          fontSize: 80 * scaleY,
           fontWeight: FontWeight.w900,
           fontFamily: 'Hind',
-          letterSpacing: 3 * scaleX,
-          shadows: const [Shadow(color: Color(0xDD4A0000), offset: Offset(0, 4), blurRadius: 4)],
+          letterSpacing: 2.5 * scaleX,
+          shadows: const [Shadow(color: Color(0xDD4A0000), offset: Offset(0, 3), blurRadius: 4)],
         ),
       );
 
-      // Headline Text
+      // Headline Text centered in #hl (left:545..1880, top:10..100)
       final hlText = headlineText.trim().isNotEmpty ? headlineText.trim() : "श्री न्यूज़ 24x7 में आपका स्वागत है";
-      final hlPainter = TextPainter(
-        text: TextSpan(
-          text: hlText,
-          style: TextStyle(
-            color: Colors.white,
-            fontSize: 46 * scaleY,
-            fontWeight: FontWeight.w800,
-            fontFamily: 'Hind',
-            shadows: const [Shadow(color: Color(0x99000000), offset: Offset(0, 3), blurRadius: 4)],
-          ),
+      _paintCenteredText(
+        canvas: canvas,
+        text: hlText,
+        rect: ui.Rect.fromLTWH(545 * scaleX, bandY + 10 * scaleY, 1335 * scaleX, 90 * scaleY),
+        style: TextStyle(
+          color: Colors.white,
+          fontSize: 52 * scaleY,
+          fontWeight: FontWeight.w800,
+          fontFamily: 'Hind',
+          shadows: const [Shadow(color: Color(0x99000000), offset: Offset(0, 3), blurRadius: 4)],
         ),
-        textDirection: TextDirection.ltr,
-        maxLines: 1,
-        ellipsis: '...',
       );
-      hlPainter.layout(maxWidth: totalW - chevW - 30 * scaleX);
-      hlPainter.paint(canvas, ui.Offset(chevW + 20 * scaleX, bandY + 22 * scaleY));
 
-      // Sub-Headline Text
-      final subText = subHeadlineText.trim().isNotEmpty ? subHeadlineText.trim() : "हम आपके लिए लाए हैं ताज़ा समाचार";
-      final subPainter = TextPainter(
-        text: TextSpan(
+      // Sub-Headline Text centered in #subt (skipped when scrolling via FFmpeg)
+      if (renderSubHeadlineText) {
+        final subText = subHeadlineText.trim().isNotEmpty ? subHeadlineText.trim() : "हम आपके लिए लाए हैं ताज़ा समाचार";
+        _paintCenteredText(
+          canvas: canvas,
           text: subText,
+          rect: ui.Rect.fromLTWH(545 * scaleX, bandY + 110 * scaleY, 1315 * scaleX, 70 * scaleY),
           style: TextStyle(
             color: const Color(0xFF141414),
-            fontSize: 34 * scaleY,
-            fontWeight: FontWeight.w700,
+            fontSize: 38 * scaleY,
+            fontWeight: FontWeight.w800,
             fontFamily: 'Hind',
           ),
-        ),
-        textDirection: TextDirection.ltr,
-        maxLines: 1,
-        ellipsis: '...',
-      );
-      subPainter.layout(maxWidth: totalW - chevW - 30 * scaleX);
-      subPainter.paint(canvas, ui.Offset(chevW + 20 * scaleX, bandY + redBarH + 16 * scaleY));
+        );
+      }
     }
   }
 
@@ -1209,26 +1309,45 @@ class OverlayRendererService {
       );
     }
 
-    // Ticker Tag: "ताजा खबर"
+    // Ticker Tag: "ताजा खबर" (centered & bold matching index.html #label)
     final tagTitle = tickerTag.trim().isNotEmpty ? tickerTag.trim() : "ताजा खबर";
-    canvas.drawRRect(
-      ui.RRect.fromRectAndRadius(
-        ui.Rect.fromLTWH(tagLeft, 970 * scaleY, tagWidth, 88 * scaleY),
-        ui.Radius.circular(enableDateTime ? 0 : 8 * scaleX),
-      ),
-      ui.Paint()..color = const Color(0xFFE11D2A),
+    canvas.drawRect(
+      ui.Rect.fromLTWH(tagLeft, 970 * scaleY, tagWidth, 88 * scaleY),
+      ui.Paint()
+        ..shader = ui.Gradient.linear(
+          ui.Offset(tagLeft, 970 * scaleY),
+          ui.Offset(tagLeft, 1058 * scaleY),
+          [const Color(0xFFE11D2A), const Color(0xFFA00A16)],
+          const [0.0, 1.0],
+        ),
     );
-    _paintText(
+    _paintCenteredText(
       canvas: canvas,
       text: tagTitle,
-      offset: ui.Offset(tagLeft + 25 * scaleX, 988 * scaleY),
-      style: TextStyle(color: Colors.white, fontSize: 34 * scaleY, fontWeight: FontWeight.w900, fontFamily: 'Hind'),
+      rect: ui.Rect.fromLTWH(tagLeft, 970 * scaleY, tagWidth, 88 * scaleY),
+      style: TextStyle(
+        color: Colors.white,
+        fontSize: 44 * scaleY,
+        fontWeight: FontWeight.w900,
+        fontFamily: 'Hind',
+        shadows: const [Shadow(color: Color(0x66000000), offset: Offset(0, 3), blurRadius: 3)],
+      ),
     );
 
-    // Ticker Text Strip (Dark Blue)
+    // Ticker Text Strip (Dark Blue gradient matching index.html #ticker)
     canvas.drawRect(
       ui.Rect.fromLTWH(tickerLeft, 970 * scaleY, tickerWidth, 88 * scaleY),
-      ui.Paint()..color = const Color(0xFF0F1E4A),
+      ui.Paint()
+        ..shader = ui.Gradient.linear(
+          ui.Offset(tickerLeft, 970 * scaleY),
+          ui.Offset(tickerLeft, 1058 * scaleY),
+          [const Color(0xFF10215F), const Color(0xFF081338)],
+          const [0.0, 1.0],
+        ),
+    );
+    canvas.drawRect(
+      ui.Rect.fromLTWH(tickerLeft, 970 * scaleY, tickerWidth, 2 * scaleY),
+      ui.Paint()..color = const Color(0xFF2A3F8F),
     );
     if (renderTickerText) {
       final tText = tickerText.trim().isNotEmpty
@@ -1366,5 +1485,39 @@ class OverlayRendererService {
     );
     painter.layout();
     painter.paint(canvas, offset);
+  }
+
+  /// Paints text centered inside [rect], automatically scaling down font size if wider than [rect.width].
+  static void _paintCenteredText({
+    required ui.Canvas canvas,
+    required String text,
+    required ui.Rect rect,
+    required TextStyle style,
+  }) {
+    double fontSize = style.fontSize ?? 32.0;
+    TextPainter painter = TextPainter(
+      text: TextSpan(text: text, style: style.copyWith(fontSize: fontSize)),
+      textDirection: TextDirection.ltr,
+      maxLines: 1,
+      ellipsis: '...',
+    )..layout();
+
+    final maxW = rect.width * 0.94;
+    while (painter.width > maxW && fontSize > 12.0) {
+      fontSize -= 2.0;
+      painter = TextPainter(
+        text: TextSpan(text: text, style: style.copyWith(fontSize: fontSize)),
+        textDirection: TextDirection.ltr,
+        maxLines: 1,
+        ellipsis: '...',
+      )..layout();
+    }
+    if (painter.width > maxW) {
+      painter.layout(maxWidth: maxW);
+    }
+
+    final dx = rect.left + (rect.width - painter.width) / 2.0;
+    final dy = rect.top + (rect.height - painter.height) / 2.0;
+    painter.paint(canvas, ui.Offset(dx, dy));
   }
 }

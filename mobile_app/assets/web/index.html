@@ -143,6 +143,8 @@ html.transparent-bg { background: transparent !important; }
 #track{position:absolute;left:0;top:0;white-space:nowrap;display:inline-block;color:#fff;font-size:40px;line-height:84px;font-weight:600;animation:scroll 40s linear infinite;will-change:transform}
 #track span{padding-right:140px}
 @keyframes scroll{from{transform:translateX(0)}to{transform:translateX(-50%)}}
+.sub-scroll-track{display:inline-block;white-space:nowrap;animation:scroll 18s linear infinite}
+.sub-scroll-track span{padding-right:100px}
 </style>
 </head>
 <body>
@@ -320,7 +322,15 @@ window.setPreviewData = function(data) {
   }
   if (data.subtitle !== undefined) {
     const subt = $('subt');
-    if (subt) subt.textContent = data.subtitle;
+    if (subt) {
+      const txt = (data.subtitle || '').trim();
+      subt.textContent = txt;
+      subt.style.justifyContent = 'center';
+      if (txt && subt.scrollWidth > 1300) {
+        subt.style.justifyContent = 'flex-start';
+        subt.innerHTML = '<div class="sub-scroll-track"><span>' + txt + '</span><span>' + txt + '</span></div>';
+      }
+    }
   }
   if (data.location !== undefined) {
     const loc = $('location');
@@ -476,10 +486,11 @@ window.setPreviewData = function(data) {
     anchor.style.top = (brkTop - 620) + 'px';
   }
 
-  // Location pin pinned strictly to top-left of video frame
+  // Location pin pinned strictly to top-left of video frame (never overlap Top Bar)
   if (locBox) {
+    const minLocTop = showTop ? 158 : 10;
     locBox.style.left = (frameX + 8) + 'px';
-    locBox.style.top = (frameY + 10) + 'px';
+    locBox.style.top = Math.max(frameY + 10, minLocTop) + 'px';
   }
 
   // 5. Video Footage Inside #frame

@@ -18,6 +18,7 @@ import '../services/video_engine_service.dart';
 import '../services/overlay_renderer_service.dart';
 import '../services/local_video_server.dart';
 import '../widgets/media_crop_dialog.dart';
+import '../widgets/media_trim_dialog.dart';
 
 class StudioScreen extends StatefulWidget {
   const StudioScreen({Key? key}) : super(key: key);
@@ -64,22 +65,28 @@ class _StudioScreenState extends State<StudioScreen> {
   double _selectedVideoDuration = 0.0;
   String? _pipLayerPath;
   String? _pipLayerName;
-  double _pipX = 0.68; // normalized 0..1 inside video frame
-  double _pipY = 0.06;
-  double _pipScale = 0.28;
+  double _mainOffsetX = 0.0; // normalized -0.5..+0.5 drag offset for main video
+  double _mainOffsetY = 0.0;
+  double _pipX = 0.68; // normalized 0..1 on full broadcast canvas
+  double _pipY = 0.20;
+  double _pipW = 0.28;
+  double _pipH = 0.28;
 
-  // Real-time InShot Native Preview + Playhead Scrubbing
+  // Real-time InShot Native Preview + Playhead Scrubbing + PiP Player
   VideoPlayerController? _previewVideoController;
+  VideoPlayerController? _pipVideoController;
   String? _previewLoadedPath;
+  List<String> _timelineThumbFrames = [];
   double _playheadSec = 0.0;
   bool _isLiveFullPreviewPlaying = false;
   bool _isLoadingLiveFullPreview = false;
   Timer? _livePreviewTimer;
   int _livePreviewClipIdx = 0;
 
-  // Undo / Redo history stacks
+  // Undo / Redo history stacks & active InShot-style tab
   final List<Map<String, dynamic>> _undoStack = [];
   final List<Map<String, dynamic>> _redoStack = [];
+  int _activeStudioTab = 0;
 
   // Stinger video clips (Intro & Outro)
   String? _introVideoPath;
@@ -98,7 +105,16 @@ class _StudioScreenState extends State<StudioScreen> {
   String _selectedVoice = 'hi-IN-MadhurNeural';
   double _ttsSpeed = 1.0;
   String _selectedAiProvider = 'groq';
-  String _selectedAiModel = 'qwen/qwen3.8-27b';
+  String _selectedAiModel = 'llama-3.3-70b-versatile';
+  String _fishApiToken = TtsService.defaultFishToken;
+  List<Map<String, String>> _customFishVoices = [];
+
+  // Single-flight seek coalescing queues for jerk-free scrubbing
+  bool _isMainSeekBusy = false;
+  int? _pendingMainSeekMs;
+  bool _isSwitchingMainController = false;
+  bool _isPipSeekBusy = false;
+  int? _pendingPipSeekMs;
 
   bool _isProcessing = false;
   double _progressValue = 0.0;
@@ -160,10 +176,26 @@ class _StudioScreenState extends State<StudioScreen> {
           if (json['muteDuringAnchor'] != null) _config.muteDuringAnchor = json['muteDuringAnchor'];
           if (json['restartFootage'] != null) _config.restartFootage = json['restartFootage'];
           if (json['restartOutroFootage'] != null) _config.restartOutroFootage = json['restartOutroFootage'];
-          if (json['selectedVoice'] != null) _selectedVoice = json['selectedVoice'];
+          if (json['selectedVoice'] != null) {
+            final sv = json['selectedVoice'].toString();
+            _selectedVoice = (sv == 'fish:auto' || sv == 'fish:') ? 'hi-IN-MadhurNeural' : sv;
+          }
           if (json['ttsSpeed'] != null) _ttsSpeed = (json['ttsSpeed'] as num).toDouble();
           if (json['aiModel'] != null) _selectedAiModel = json['aiModel'];
           if (json['aiProvider'] != null) _selectedAiProvider = json['aiProvider'];
+          if (json['aiApiKey'] != null) _apiKeyController.text = json['aiApiKey'].toString();
+          final savedFish = (json['fishApiToken'] ?? '').toString().trim();
+          _fishApiToken = savedFish.isNotEmpty ? savedFish : TtsService.defaultFishToken;
+          if (json['customFishVoices'] != null && json['customFishVoices'] is List) {
+            _customFishVoices = (json['customFishVoices'] as List)
+                .whereType<Map>()
+                .map((m) => {
+                      'id': (m['id'] ?? '').toString(),
+                      'name': (m['name'] ?? 'Custom Anchor').toString(),
+                    })
+                .where((m) => m['id']!.isNotEmpty)
+                .toList();
+          }
           if (json['sidebarItems'] != null && json['sidebarItems'] is List) {
             final items = List<String>.from(json['sidebarItems']);
             for (int i = 0; i < 5 && i < items.length; i++) {
@@ -205,6 +237,9 @@ class _StudioScreenState extends State<StudioScreen> {
         'ttsSpeed': _ttsSpeed,
         'aiModel': _selectedAiModel,
         'aiProvider': _selectedAiProvider,
+        'aiApiKey': _apiKeyController.text.trim(),
+        'fishApiToken': _fishApiToken == TtsService.defaultFishToken ? '' : _fishApiToken,
+        'customFishVoices': _customFishVoices,
         'sidebarItems': _sidebarControllers.map((c) => c.text).toList(),
       };
       await file.writeAsString(jsonEncode(data));
@@ -228,6 +263,7 @@ class _StudioScreenState extends State<StudioScreen> {
     _finalVideoPlayerController?.dispose();
     _voicePreviewPlayer?.dispose();
     _previewVideoController?.dispose();
+    _pipVideoController?.dispose();
     _livePreviewTimer?.cancel();
     super.dispose();
   }
@@ -309,8 +345,13 @@ class _StudioScreenState extends State<StudioScreen> {
     };
 
     final useNativeBackdrop = _timelineClips.isNotEmpty ? 'true' : 'false';
+    final minLocTop = _config.enableTopBar ? 158 : 10;
     final jsCall =
         'if (window.setPreviewData) { window.setPreviewData(${jsonEncode(data)}); } '
+        'var locEl = document.getElementById("loc"); '
+        'if (locEl && ${isVertical ? 'false' : 'true'}) { var ct = parseFloat(locEl.style.top || "0"); if (ct < $minLocTop) locEl.style.top = "${minLocTop}px"; } '
+        'var st = document.getElementById("flutter-trans-css"); '
+        'if (!st) { st = document.createElement("style"); st.id = "flutter-trans-css"; st.innerHTML = "body.transparent-bg .poster, body.transparent-bg .redBg, body.transparent-bg #canvas, html.transparent-bg { background: transparent !important; }"; document.head.appendChild(st); } '
         'if ($useNativeBackdrop) { document.documentElement.classList.add("transparent-bg"); document.body.classList.add("transparent-bg"); } '
         'else { document.documentElement.classList.remove("transparent-bg"); document.body.classList.remove("transparent-bg"); }';
     _webViewController.runJavaScript(jsCall);
@@ -339,6 +380,17 @@ class _StudioScreenState extends State<StudioScreen> {
       return;
     }
 
+    if (_selectedVoice.startsWith('fish:') && _fishApiToken.trim().isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Fish Audio API Token set nahi hai — Settings me token dalein (ya Edge voice chunein).'),
+          backgroundColor: Colors.amber,
+        ),
+      );
+      _showFishSettingsDialog();
+      return;
+    }
+
     setState(() {
       _isLoadingVoicePreview = true;
     });
@@ -348,6 +400,7 @@ class _StudioScreenState extends State<StudioScreen> {
         text: script,
         voice: _selectedVoice,
         speed: _ttsSpeed,
+        fishApiKey: _fishApiToken,
       );
 
       _voicePreviewPlayer?.dispose();
@@ -419,7 +472,10 @@ class _StudioScreenState extends State<StudioScreen> {
       'pipName': _pipLayerName,
       'pipX': _pipX,
       'pipY': _pipY,
-      'pipScale': _pipScale,
+      'pipW': _pipW,
+      'pipH': _pipH,
+      'mainOffsetX': _mainOffsetX,
+      'mainOffsetY': _mainOffsetY,
       'frameScale': _config.frameScale,
     };
   }
@@ -441,12 +497,16 @@ class _StudioScreenState extends State<StudioScreen> {
       _pipLayerName = snap['pipName'] as String?;
       _pipX = snap['pipX'] as double;
       _pipY = snap['pipY'] as double;
-      _pipScale = snap['pipScale'] as double;
+      _pipW = snap['pipW'] as double;
+      _pipH = snap['pipH'] as double;
+      _mainOffsetX = (snap['mainOffsetX'] as double?) ?? 0.0;
+      _mainOffsetY = (snap['mainOffsetY'] as double?) ?? 0.0;
       _config.frameScale = snap['frameScale'] as double;
       _syncLegacyMediaLists();
     });
     _syncConfigToWeb();
     _syncNativePreviewToPlayhead();
+    _refreshPlayheadFilmstrip();
   }
 
   void _undo() {
@@ -488,6 +548,62 @@ class _StudioScreenState extends State<StudioScreen> {
     return (index: 0, localSec: 0.0);
   }
 
+  void _queueMainSeek(int targetMs) {
+    _pendingMainSeekMs = targetMs;
+    if (_isMainSeekBusy || _isSwitchingMainController) return;
+    _drainMainSeekQueue();
+  }
+
+  Future<void> _drainMainSeekQueue() async {
+    if (_isMainSeekBusy) return;
+    _isMainSeekBusy = true;
+    try {
+      while (_pendingMainSeekMs != null && mounted) {
+        final ms = _pendingMainSeekMs!;
+        _pendingMainSeekMs = null;
+        final ctrl = _previewVideoController;
+        if (ctrl == null || !ctrl.value.isInitialized || _isLiveFullPreviewPlaying) {
+          break;
+        }
+        await ctrl.seekTo(Duration(milliseconds: ms));
+      }
+    } catch (_) {
+    } finally {
+      _isMainSeekBusy = false;
+      if (_pendingMainSeekMs != null && mounted) {
+        _drainMainSeekQueue();
+      }
+    }
+  }
+
+  void _queuePipSeek(int targetMs) {
+    _pendingPipSeekMs = targetMs;
+    if (_isPipSeekBusy) return;
+    _drainPipSeekQueue();
+  }
+
+  Future<void> _drainPipSeekQueue() async {
+    if (_isPipSeekBusy) return;
+    _isPipSeekBusy = true;
+    try {
+      while (_pendingPipSeekMs != null && mounted) {
+        final ms = _pendingPipSeekMs!;
+        _pendingPipSeekMs = null;
+        final ctrl = _pipVideoController;
+        if (ctrl == null || !ctrl.value.isInitialized || _isLiveFullPreviewPlaying) {
+          break;
+        }
+        await ctrl.seekTo(Duration(milliseconds: ms));
+      }
+    } catch (_) {
+    } finally {
+      _isPipSeekBusy = false;
+      if (_pendingPipSeekMs != null && mounted) {
+        _drainPipSeekQueue();
+      }
+    }
+  }
+
   Future<void> _syncNativePreviewToPlayhead({bool forceReload = false}) async {
     if (_timelineClips.isEmpty) {
       await _previewVideoController?.dispose();
@@ -500,6 +616,13 @@ class _StudioScreenState extends State<StudioScreen> {
     final resolved = _resolvePlayheadClip();
     final clip = _timelineClips[resolved.index];
     _livePreviewClipIdx = resolved.index;
+    _selectedClipIndex = resolved.index;
+
+    if (!_isLiveFullPreviewPlaying && _pipVideoController != null && _pipVideoController!.value.isInitialized) {
+      final pipDurMs = math.max(100, _pipVideoController!.value.duration.inMilliseconds);
+      final pipTargetMs = ((_playheadSec * 1000).round()) % pipDurMs;
+      _queuePipSeek(pipTargetMs);
+    }
 
     if (clip.isImage) {
       if (_previewVideoController != null && _previewVideoController!.value.isPlaying) {
@@ -509,20 +632,48 @@ class _StudioScreenState extends State<StudioScreen> {
       return;
     }
 
-    if (forceReload || _previewLoadedPath != clip.path || _previewVideoController == null) {
-      await _previewVideoController?.dispose();
-      _previewVideoController = VideoPlayerController.file(File(clip.path));
-      _previewLoadedPath = clip.path;
-      await _previewVideoController!.initialize();
-      await _previewVideoController!.setVolume(clip.volume);
+    final needsInit = forceReload || _previewLoadedPath != clip.path || _previewVideoController == null;
+    if (needsInit) {
+      if (_isSwitchingMainController && !forceReload) return;
+      _isSwitchingMainController = true;
+      try {
+        await _previewVideoController?.dispose();
+        _previewVideoController = VideoPlayerController.file(File(clip.path));
+        _previewLoadedPath = clip.path;
+        await _previewVideoController!.initialize();
+        await _previewVideoController!.setVolume(clip.volume);
+      } finally {
+        _isSwitchingMainController = false;
+      }
+      if (mounted) setState(() {});
     }
 
     final targetSourceSec = (clip.trimStartSec + resolved.localSec * clip.speed)
         .clamp(clip.trimStartSec, clip.trimEndSec);
     if (!_isLiveFullPreviewPlaying) {
-      await _previewVideoController!.seekTo(Duration(milliseconds: (targetSourceSec * 1000).round()));
+      _queueMainSeek((targetSourceSec * 1000).round());
     }
-    if (mounted) setState(() {});
+  }
+
+  Future<void> _refreshPlayheadFilmstrip() async {
+    if (_timelineClips.isEmpty) {
+      if (mounted) setState(() => _timelineThumbFrames = []);
+      return;
+    }
+    final frames = <String>[];
+    final perClipCount = _timelineClips.length == 1 ? 10 : (_timelineClips.length <= 3 ? 4 : 2);
+    for (final c in _timelineClips) {
+      final f = await VideoEngineService.extractFilmstrip(
+        c.path,
+        startSec: c.trimStartSec,
+        durationSec: math.max(0.5, c.activeSourceSpanSec),
+        count: perClipCount,
+      );
+      frames.addAll(f);
+    }
+    if (mounted) {
+      setState(() => _timelineThumbFrames = frames);
+    }
   }
 
   void _syncLegacyMediaLists() {
@@ -579,6 +730,7 @@ class _StudioScreenState extends State<StudioScreen> {
         LocalVideoServer.setVideoPath(_selectedVideoPath);
         _syncConfigToWeb();
         await _syncNativePreviewToPlayhead(forceReload: true);
+        _refreshPlayheadFilmstrip();
       }
     }
   }
@@ -593,6 +745,7 @@ class _StudioScreenState extends State<StudioScreen> {
       LocalVideoServer.setVideoPath(_selectedVideoPath);
       _syncConfigToWeb();
       _syncNativePreviewToPlayhead(forceReload: true);
+      _refreshPlayheadFilmstrip();
     }
   }
 
@@ -601,11 +754,13 @@ class _StudioScreenState extends State<StudioScreen> {
     _stopFullLivePreview();
     setState(() {
       _timelineClips.clear();
+      _timelineThumbFrames = [];
       _syncLegacyMediaLists();
     });
     LocalVideoServer.setVideoPath(null);
     _syncConfigToWeb();
     _syncNativePreviewToPlayhead();
+    _refreshPlayheadFilmstrip();
   }
 
   void _moveClip(int index, int delta) {
@@ -667,6 +822,7 @@ class _StudioScreenState extends State<StudioScreen> {
         _selectedClipIndex = targetIdx + 1;
         _syncLegacyMediaLists();
       });
+      _refreshPlayheadFilmstrip();
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text('✂️ Split at ${_playheadSec.toStringAsFixed(1)}s!'),
@@ -689,118 +845,135 @@ class _StudioScreenState extends State<StudioScreen> {
   Future<void> _editClipProperties(int index) async {
     if (index < 0 || index >= _timelineClips.length) return;
     final clip = _timelineClips[index];
-    double trimStart = clip.trimStartSec;
-    double trimEnd = clip.trimEndSec;
-    double speed = clip.speed;
-    double volume = clip.volume;
-    bool kenBurns = clip.kenBurns;
-    double photoDur = clip.playbackDurationSec;
+    final res = await showDialog<MediaTrimResult>(
+      context: context,
+      builder: (_) => MediaTrimDialog(clip: clip),
+    );
+    if (res != null && mounted) {
+      _pushUndoState();
+      setState(() {
+        clip.trimStartSec = res.trimStart;
+        clip.trimEndSec = res.trimEnd;
+        clip.speed = res.speed;
+        clip.volume = res.volume;
+        _syncLegacyMediaLists();
+      });
+      _syncNativePreviewToPlayhead();
+      _refreshPlayheadFilmstrip();
+    }
+  }
 
+  Future<void> _showPipAdjustDialog() async {
+    if (_pipLayerPath == null) return;
+    _pushUndoState();
+    // BottomSheet with transparent barrier so the live Monitor stays visible while adjusting!
     await showModalBottomSheet(
       context: context,
-      backgroundColor: const Color(0xFF1E293B),
-      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(16))),
+      barrierColor: Colors.transparent,
+      backgroundColor: const Color(0xEE111827),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
       builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setModalState) => Padding(
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                '${clip.isImage ? "Photo" : "Video"} Settings: ${clip.fileName}',
-                style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 14),
-                overflow: TextOverflow.ellipsis,
-              ),
-              const SizedBox(height: 12),
-              if (clip.isImage) ...[
-                Text('Photo Duration: ${photoDur.toStringAsFixed(1)}s',
-                    style: const TextStyle(color: Colors.white70, fontSize: 12)),
-                Slider(
-                  value: photoDur.clamp(1.0, 15.0),
-                  min: 1.0,
-                  max: 15.0,
-                  divisions: 28,
-                  activeColor: Colors.amber,
-                  onChanged: (v) => setModalState(() => photoDur = v),
-                ),
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Smooth Zoom Motion (Ken Burns)',
-                      style: TextStyle(color: Colors.white, fontSize: 13)),
-                  value: kenBurns,
-                  activeColor: Colors.amber,
-                  onChanged: (v) => setModalState(() => kenBurns = v),
-                ),
-              ] else ...[
-                Text('Trim: ${trimStart.toStringAsFixed(1)}s - ${trimEnd.toStringAsFixed(1)}s (Max ${clip.sourceDurationSec.toStringAsFixed(1)}s)',
-                    style: const TextStyle(color: Colors.white70, fontSize: 12)),
-                RangeSlider(
-                  values: RangeValues(
-                    trimStart.clamp(0.0, clip.sourceDurationSec),
-                    trimEnd.clamp(0.2, clip.sourceDurationSec),
+        builder: (ctx, setModalState) => SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      const Icon(Icons.layers, color: Colors.purpleAccent, size: 18),
+                      const SizedBox(width: 8),
+                      const Expanded(
+                        child: Text('Adjust PiP Position & Size (Watch Monitor Live)',
+                            style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13)),
+                      ),
+                      TextButton(
+                        onPressed: () => Navigator.pop(ctx),
+                        child: const Text('Done', style: TextStyle(color: Colors.amber, fontWeight: FontWeight.bold)),
+                      ),
+                    ],
                   ),
-                  min: 0.0,
-                  max: math.max(0.5, clip.sourceDurationSec),
-                  activeColor: Colors.blueAccent,
-                  onChanged: (rv) {
-                    if (rv.end - rv.start >= 0.3) {
-                      setModalState(() {
-                        trimStart = rv.start;
-                        trimEnd = rv.end;
-                      });
-                    }
-                  },
-                ),
-                Text('Clip Speed: ${speed.toStringAsFixed(2)}x',
-                    style: const TextStyle(color: Colors.white70, fontSize: 12)),
-                Slider(
-                  value: speed.clamp(0.5, 2.0),
-                  min: 0.5,
-                  max: 2.0,
-                  divisions: 15,
-                  activeColor: Colors.amber,
-                  onChanged: (v) => setModalState(() => speed = v),
-                ),
-                Text('Clip Audio Volume: ${(volume * 100).round()}%',
-                    style: const TextStyle(color: Colors.white70, fontSize: 12)),
-                Slider(
-                  value: volume.clamp(0.0, 1.0),
-                  min: 0.0,
-                  max: 1.0,
-                  divisions: 10,
-                  activeColor: Colors.greenAccent,
-                  onChanged: (v) => setModalState(() => volume = v),
-                ),
-              ],
-              const SizedBox(height: 8),
-              SizedBox(
-                width: double.infinity,
-                child: ElevatedButton(
-                  style: ElevatedButton.styleFrom(backgroundColor: Colors.amber, foregroundColor: Colors.black),
-                  onPressed: () {
-                    setState(() {
-                      if (clip.isImage) {
-                        clip.trimStartSec = 0.0;
-                        clip.trimEndSec = photoDur;
-                        clip.kenBurns = kenBurns;
-                      } else {
-                        clip.trimStartSec = trimStart;
-                        clip.trimEndSec = trimEnd;
-                        clip.speed = speed;
-                        clip.volume = volume;
-                      }
-                      _syncLegacyMediaLists();
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      _pipPresetChip('Top-Right', 0.68, 0.16, 0.28, 0.28, setModalState),
+                      _pipPresetChip('Top-Left', 0.04, 0.16, 0.28, 0.28, setModalState),
+                      _pipPresetChip('Side-Right', 0.64, 0.22, 0.34, 0.45, setModalState),
+                      _pipPresetChip('Side-Left', 0.02, 0.22, 0.34, 0.45, setModalState),
+                      _pipPresetChip('Bottom-Right', 0.68, 0.46, 0.28, 0.26, setModalState),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  _pipSliderRow('Left ↔ Right', _pipX, 0.0, 0.85, (v) {
+                    setModalState(() => _pipX = v.clamp(0.0, 1.0 - _pipW));
+                    setState(() {});
+                  }),
+                  _pipSliderRow('Top ↕ Bottom', _pipY, 0.0, 0.85, (v) {
+                    setModalState(() => _pipY = v.clamp(0.0, 1.0 - _pipH));
+                    setState(() {});
+                  }),
+                  _pipSliderRow('Width', _pipW, 0.12, 0.70, (v) {
+                    setModalState(() {
+                      _pipW = v;
+                      _pipX = _pipX.clamp(0.0, 1.0 - _pipW);
                     });
-                    Navigator.pop(ctx);
-                  },
-                  child: const Text('Apply Changes', style: TextStyle(fontWeight: FontWeight.bold)),
-                ),
+                    setState(() {});
+                  }),
+                  _pipSliderRow('Height', _pipH, 0.12, 0.70, (v) {
+                    setModalState(() {
+                      _pipH = v;
+                      _pipY = _pipY.clamp(0.0, 1.0 - _pipH);
+                    });
+                    setState(() {});
+                  }),
+                ],
               ),
-            ],
+            ),
           ),
         ),
       ),
+    );
+  }
+
+  Widget _pipPresetChip(String label, double x, double y, double w, double h, StateSetter setModalState) {
+    return ActionChip(
+      label: Text(label, style: const TextStyle(color: Colors.white, fontSize: 11)),
+      backgroundColor: Colors.white12,
+      onPressed: () {
+        setModalState(() {
+          _pipW = w;
+          _pipH = h;
+          _pipX = x;
+          _pipY = y;
+        });
+        setState(() {});
+      },
+    );
+  }
+
+  Widget _pipSliderRow(String label, double val, double min, double max, ValueChanged<double> onChanged) {
+    return Row(
+      children: [
+        SizedBox(
+          width: 82,
+          child: Text('$label (${(val * 100).round()}%)', style: const TextStyle(color: Colors.white70, fontSize: 11)),
+        ),
+        Expanded(
+          child: Slider(
+            value: val.clamp(min, max),
+            min: min,
+            max: max,
+            activeColor: Colors.purpleAccent,
+            onChanged: onChanged,
+          ),
+        ),
+      ],
     );
   }
 
@@ -811,14 +984,30 @@ class _StudioScreenState extends State<StudioScreen> {
       allowMultiple: false,
     );
     if (result != null && result.files.isNotEmpty && result.files.first.path != null) {
-      setState(() {
-        _pipLayerPath = result.files.first.path;
-        _pipLayerName = result.files.first.name;
-      });
+      final path = result.files.first.path!;
+      _pushUndoState();
+      await _pipVideoController?.dispose();
+      _pipVideoController = null;
+      if (!TimelineClip.isImagePath(path)) {
+        final pc = VideoPlayerController.file(File(path));
+        await pc.initialize();
+        await pc.setLooping(true);
+        await pc.setVolume(0.0);
+        _pipVideoController = pc;
+      }
+      if (mounted) {
+        setState(() {
+          _pipLayerPath = path;
+          _pipLayerName = result.files.first.name;
+        });
+      }
     }
   }
 
   void _clearPipLayer() {
+    _pushUndoState();
+    _pipVideoController?.dispose();
+    _pipVideoController = null;
     setState(() {
       _pipLayerPath = null;
       _pipLayerName = null;
@@ -830,6 +1019,7 @@ class _StudioScreenState extends State<StudioScreen> {
     _livePreviewTimer = null;
     _voicePreviewPlayer?.pause();
     _previewVideoController?.pause();
+    _pipVideoController?.pause();
     if (mounted) {
       setState(() {
         _isLiveFullPreviewPlaying = false;
@@ -838,53 +1028,82 @@ class _StudioScreenState extends State<StudioScreen> {
     }
   }
 
-  Future<void> _toggleFullLivePreview() async {
+  Future<void> _toggleFullLivePreview({bool withVoice = true}) async {
     if (_isLiveFullPreviewPlaying) {
       _stopFullLivePreview();
       return;
     }
 
-    if (_timelineClips.isEmpty && _scriptController.text.trim().isEmpty) {
+    if (_timelineClips.isEmpty && (!withVoice || _scriptController.text.trim().isEmpty)) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Add at least 1 clip/photo or a script to preview.')),
+        const SnackBar(content: Text('Add at least 1 clip/photo to preview.')),
       );
+      return;
+    }
+
+    if (withVoice &&
+        (_selectedAudioPath == null || !File(_selectedAudioPath!).existsSync()) &&
+        _scriptController.text.trim().isNotEmpty &&
+        _selectedVoice.startsWith('fish:') &&
+        _fishApiToken.trim().isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Fish Audio API Token set nahi hai — Settings me token dalein (ya Edge voice chunein).'),
+          backgroundColor: Colors.amber,
+        ),
+      );
+      _showFishSettingsDialog();
       return;
     }
 
     setState(() => _isLoadingLiveFullPreview = true);
     try {
-      String? audioPath = _selectedAudioPath;
-      if ((audioPath == null || !File(audioPath).existsSync()) &&
-          _scriptController.text.trim().isNotEmpty) {
-        audioPath = await TtsService.generateSpeech(
-          text: _scriptController.text.trim(),
-          voice: _selectedVoice,
-          speed: _ttsSpeed,
-        );
-      }
+      String? audioPath;
+      if (withVoice) {
+        audioPath = _selectedAudioPath;
+        if ((audioPath == null || !File(audioPath).existsSync()) &&
+            _scriptController.text.trim().isNotEmpty) {
+          audioPath = await TtsService.generateSpeech(
+            text: _scriptController.text.trim(),
+            voice: _selectedVoice,
+            speed: _ttsSpeed,
+            fishApiKey: _fishApiToken,
+          );
+        }
 
-      if (audioPath != null && File(audioPath).existsSync()) {
-        _voicePreviewPlayer?.dispose();
-        _voicePreviewPlayer = VideoPlayerController.file(File(audioPath));
-        await _voicePreviewPlayer!.initialize();
-        final int maxAudioMs = math.max(0, _voicePreviewPlayer!.value.duration.inMilliseconds - 100);
-        final int audioSeekMs = (_playheadSec * 1000).round().clamp(0, maxAudioMs).toInt();
-        await _voicePreviewPlayer!.seekTo(Duration(milliseconds: audioSeekMs));
-        await _voicePreviewPlayer!.play();
+        if (audioPath != null && File(audioPath).existsSync()) {
+          _voicePreviewPlayer?.dispose();
+          _voicePreviewPlayer = VideoPlayerController.file(File(audioPath));
+          await _voicePreviewPlayer!.initialize();
+          final int maxAudioMs = math.max(0, _voicePreviewPlayer!.value.duration.inMilliseconds - 100);
+          final int audioSeekMs = (_playheadSec * 1000).round().clamp(0, maxAudioMs).toInt();
+          await _voicePreviewPlayer!.seekTo(Duration(milliseconds: audioSeekMs));
+          await _voicePreviewPlayer!.play();
+        }
       }
 
       if (_timelineClips.isNotEmpty) {
+        // If playhead is already at the very end, restart from 0
+        if (_playheadSec >= _selectedVideoDuration - 0.15) {
+          _playheadSec = 0.0;
+        }
+        final resolved0 = _resolvePlayheadClip();
+        final clip0 = _timelineClips[resolved0.index];
         await _syncNativePreviewToPlayhead();
-        final clip = _timelineClips[_livePreviewClipIdx];
-        if (!clip.isImage && _previewVideoController != null && _previewVideoController!.value.isInitialized) {
-          await _previewVideoController!.setPlaybackSpeed(clip.speed.clamp(0.5, 2.0));
+        if (!clip0.isImage && _previewVideoController != null && _previewVideoController!.value.isInitialized) {
+          final targetMs = ((clip0.trimStartSec + resolved0.localSec * clip0.speed) * 1000).round();
+          await _previewVideoController!.seekTo(Duration(milliseconds: targetMs));
+          await _previewVideoController!.setPlaybackSpeed(clip0.speed.clamp(0.5, 2.0));
           await _previewVideoController!.play();
+        }
+        if (_pipVideoController != null && _pipVideoController!.value.isInitialized) {
+          await _pipVideoController!.play();
         }
       }
 
       setState(() {
         _isLiveFullPreviewPlaying = true;
-        _isPlayingVoicePreview = audioPath != null;
+        _isPlayingVoicePreview = withVoice && audioPath != null;
       });
 
       _livePreviewTimer?.cancel();
@@ -894,30 +1113,35 @@ class _StudioScreenState extends State<StudioScreen> {
           return;
         }
         final totalLoop = _timelineClips.fold<double>(0.0, (s, c) => s + c.effectiveDurationSec);
+        bool wrapped = false;
         setState(() {
           _playheadSec += 0.1;
           if (totalLoop > 0 && _playheadSec >= totalLoop) {
             _playheadSec = 0.0;
+            wrapped = true;
           }
         });
 
         if (_timelineClips.isNotEmpty) {
           final prevIdx = _livePreviewClipIdx;
           final resolved = _resolvePlayheadClip();
-          if (resolved.index != prevIdx) {
-            await _syncNativePreviewToPlayhead(forceReload: true);
+          if (resolved.index != prevIdx || wrapped) {
+            await _syncNativePreviewToPlayhead(forceReload: resolved.index != prevIdx);
             final newClip = _timelineClips[resolved.index];
             if (!newClip.isImage && _previewVideoController != null && _previewVideoController!.value.isInitialized) {
+              await _previewVideoController!.seekTo(Duration(milliseconds: (newClip.trimStartSec * 1000).round()));
               await _previewVideoController!.setPlaybackSpeed(newClip.speed.clamp(0.5, 2.0));
               await _previewVideoController!.play();
             }
           }
         }
 
-        final vp = _voicePreviewPlayer;
-        if (vp != null && vp.value.isInitialized) {
-          if (vp.value.position >= vp.value.duration && vp.value.duration > Duration.zero) {
-            _stopFullLivePreview();
+        if (withVoice) {
+          final vp = _voicePreviewPlayer;
+          if (vp != null && vp.value.isInitialized) {
+            if (vp.value.position >= vp.value.duration && vp.value.duration > Duration.zero) {
+              _stopFullLivePreview();
+            }
           }
         }
       });
@@ -1036,6 +1260,7 @@ class _StudioScreenState extends State<StudioScreen> {
         apiKey: _apiKeyController.text.trim(),
         provider: _selectedAiProvider,
         model: _selectedAiModel,
+        includeEmotionTags: _selectedVoice.startsWith('fish:'),
       );
 
       setState(() {
@@ -1075,69 +1300,6 @@ class _StudioScreenState extends State<StudioScreen> {
     }
   }
 
-  void _showApiKeyDialog() {
-    showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF1E293B),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-        title: const Row(
-          children: [
-            Icon(Icons.vpn_key_rounded, color: Colors.amber, size: 20),
-            SizedBox(width: 8),
-            Text('Custom AI API Key', style: TextStyle(color: Colors.white, fontSize: 15)),
-          ],
-        ),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(
-              'Default built-in Groq key is active. To use your personal Groq/Mistral key, paste it below:',
-              style: TextStyle(color: Colors.white70, fontSize: 12),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: _apiKeyController,
-              style: const TextStyle(color: Colors.white, fontSize: 12),
-              decoration: InputDecoration(
-                hintText: 'gsk_... (Groq) or Mistral key',
-                hintStyle: const TextStyle(color: Colors.white38, fontSize: 11),
-                filled: true,
-                fillColor: const Color(0xFF0F172A),
-                border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
-              ),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () {
-              _apiKeyController.clear();
-              _saveSettings();
-              Navigator.pop(ctx);
-              ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(content: Text('Reverted to default built-in Groq key')),
-              );
-            },
-            child: const Text('Reset Default', style: TextStyle(color: Colors.white60)),
-          ),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(backgroundColor: Colors.blueAccent),
-            onPressed: () {
-              _saveSettings();
-              Navigator.pop(ctx);
-              ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(content: Text('Custom API key saved!')),
-              );
-            },
-            child: const Text('Save', style: TextStyle(color: Colors.white)),
-          ),
-        ],
-      ),
-    );
-  }
-
   Future<void> _saveVideoToDownloads() async {
     if (_finalVideoPath == null || !File(_finalVideoPath!).existsSync()) return;
     try {
@@ -1167,7 +1329,7 @@ class _StudioScreenState extends State<StudioScreen> {
         showDialog(
           context: context,
           builder: (ctx) => AlertDialog(
-            backgroundColor: const Color(0xFF1E293B),
+            backgroundColor: const Color(0xFF111827),
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
             title: const Row(
               children: [
@@ -1232,7 +1394,7 @@ class _StudioScreenState extends State<StudioScreen> {
       final proceed = await showDialog<bool>(
         context: context,
         builder: (ctx) => AlertDialog(
-          backgroundColor: const Color(0xFF1E293B),
+          backgroundColor: const Color(0xFF111827),
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
           title: const Row(
             children: [
@@ -1288,6 +1450,7 @@ class _StudioScreenState extends State<StudioScreen> {
             text: _scriptController.text.trim(),
             voice: _selectedVoice,
             speed: _ttsSpeed,
+            fishApiKey: _fishApiToken,
           );
 
           if (_config.audioMixMode == "intro_then_ground_outro" &&
@@ -1300,6 +1463,7 @@ class _StudioScreenState extends State<StudioScreen> {
               text: _outroController.text.trim(),
               voice: _selectedVoice,
               speed: _ttsSpeed,
+              fishApiKey: _fishApiToken,
             );
           }
         }
@@ -1322,16 +1486,20 @@ class _StudioScreenState extends State<StudioScreen> {
         targetHeight: targetH,
         customLogoPath: _selectedLogoPath,
         renderTickerText: false,
+        renderSubHeadlineText: !OverlayRendererService.shouldScrollSubHeadline(_config),
       );
 
       final outputPath = await VideoEngineService.renderVideo(
         videoPath: _selectedVideoPath!,
         videoPaths: _selectedVideoPaths,
         timelineClips: _timelineClips,
+        mainOffsetX: _mainOffsetX,
+        mainOffsetY: _mainOffsetY,
         pipVideoPath: _pipLayerPath,
         pipX: _pipX,
         pipY: _pipY,
-        pipScale: _pipScale,
+        pipW: _pipW,
+        pipH: _pipH,
         audioPath: mainAudioPath,
         overlayPath: overlayPath,
         config: _config,
@@ -1370,7 +1538,7 @@ class _StudioScreenState extends State<StudioScreen> {
       showDialog(
         context: context,
         builder: (ctx) => AlertDialog(
-          backgroundColor: const Color(0xFF1E293B),
+          backgroundColor: const Color(0xFF111827),
           title: const Text('Rendering Error', style: TextStyle(color: Colors.redAccent)),
           content: SingleChildScrollView(
             child: Text('$e', style: const TextStyle(color: Colors.white70, fontSize: 12)),
@@ -1398,9 +1566,9 @@ class _StudioScreenState extends State<StudioScreen> {
     final monitorRatio = isVertical ? (9 / 16) : (16 / 9);
 
     return Scaffold(
-      backgroundColor: const Color(0xFF0B1120),
+      backgroundColor: const Color(0xFF070B14),
       appBar: AppBar(
-        backgroundColor: const Color(0xFF0F172A),
+        backgroundColor: const Color(0xFF0D1322),
         elevation: 2,
         title: Row(
           children: const [
@@ -1430,111 +1598,227 @@ class _StudioScreenState extends State<StudioScreen> {
             icon: const Icon(Icons.refresh, color: Colors.white70),
             onPressed: _refreshStudio,
           ),
+          IconButton(
+            tooltip: 'Fish Audio & Voice Settings',
+            icon: Icon(
+              Icons.settings,
+              color: _fishApiToken.trim().isNotEmpty ? Colors.amberAccent : Colors.white70,
+            ),
+            onPressed: _showFishSettingsDialog,
+          ),
         ],
       ),
-      body: SingleChildScrollView(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              // ==========================================
-              // LIVE LAYOUT & OUTPUT MONITOR
-              // ==========================================
-              _buildMonitorCard(monitorRatio, isVertical),
-
-              const SizedBox(height: 16),
-
-              // ==========================================
-              // 1. VIDEO FOOTAGE & CHANNEL LOGO
-              // ==========================================
-              _buildStep1Card(),
-
-              const SizedBox(height: 16),
-
-              // ==========================================
-              // 2. AUDIO & VOICEOVER ENGINE
-              // ==========================================
-              _buildStep2Card(),
-
-              const SizedBox(height: 16),
-
-              // ==========================================
-              // 3. BROADCAST LAYOUT, HEADLINES & TOGGLES
-              // ==========================================
-              _buildStep3Card(isVertical),
-
-              const SizedBox(height: 16),
-
-              // ==========================================
-              // 4. BROADCAST AUDIO MIXING & VIDEO TIMELINE
-              // ==========================================
-              _buildStep4Card(),
-
-              const SizedBox(height: 20),
-
-              // ==========================================
-              // GENERATE / DOWNLOAD BUTTON
-              // ==========================================
-              _buildGenerateSection(),
-
-              const SizedBox(height: 40),
-            ],
+      body: Container(
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [Color(0xFF060913), Color(0xFF0B1222)],
           ),
+        ),
+        child: Column(
+          children: [
+            // PINNED INSHOT-STYLE LIVE MONITOR (Always visible even when opening tabs/PiP sheet!)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(10, 8, 10, 6),
+              child: _buildMonitorCard(monitorRatio, isVertical),
+            ),
+
+            // SLEEK 4-TAB INSHOT TOOLBAR
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              child: Container(
+                padding: const EdgeInsets.all(4),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF111827),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: const Color(0xFF26344E)),
+                  boxShadow: [
+                    BoxShadow(color: Colors.black.withOpacity(0.35), blurRadius: 8, offset: const Offset(0, 3)),
+                  ],
+                ),
+                child: Row(
+                  children: [
+                    _buildStudioTab(0, Icons.movie_creation_outlined, 'Media'),
+                    _buildStudioTab(1, Icons.mic_none, 'Voice/AI'),
+                    _buildStudioTab(2, Icons.newspaper, 'Banner'),
+                    _buildStudioTab(3, Icons.rocket_launch_outlined, 'Export'),
+                  ],
+                ),
+              ),
+            ),
+
+            const SizedBox(height: 8),
+
+            // INDEPENDENT SCROLLABLE TAB CONTENT
+            Expanded(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(10, 0, 10, 28),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (_activeStudioTab == 0) _buildStep1Card(),
+                    if (_activeStudioTab == 1) _buildStep2Card(),
+                    if (_activeStudioTab == 2) _buildStep3Card(isVertical),
+                    if (_activeStudioTab == 3) ...[
+                      _buildStep4Card(),
+                      const SizedBox(height: 12),
+                      _buildGenerateSection(),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ],
         ),
       ),
     );
   }
 
-  // Monitor Card
+  // Monitor Card (Pinned at top with Live Drag + InShot Vertical-Line Filmstrip Scrubber)
   Widget _buildMonitorCard(double monitorRatio, bool isVertical) {
     return Container(
       decoration: BoxDecoration(
-        color: const Color(0xFF1E293B),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: const Color(0xFF334155)),
+        gradient: const LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [Color(0xFF141D30), Color(0xFF0E1525)],
+        ),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: const Color(0xFF2A3956)),
+        boxShadow: [
+          BoxShadow(color: Colors.black.withOpacity(0.4), blurRadius: 10, offset: const Offset(0, 4)),
+        ],
       ),
-      padding: const EdgeInsets.all(14),
+      padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              const Text(
-                'Live Layout & Output Monitor',
-                style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 15),
+              Row(
+                children: [
+                  const Text(
+                    'Live Monitor',
+                    style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13),
+                  ),
+                  if (_mainOffsetX.abs() > 0.01 || _mainOffsetY.abs() > 0.01) ...[
+                    const SizedBox(width: 6),
+                    InkWell(
+                      onTap: () {
+                        _pushUndoState();
+                        setState(() {
+                          _mainOffsetX = 0.0;
+                          _mainOffsetY = 0.0;
+                        });
+                      },
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: Colors.amber.withOpacity(0.18),
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        child: const Text('Center Video', style: TextStyle(color: Colors.amber, fontSize: 9, fontWeight: FontWeight.bold)),
+                      ),
+                    ),
+                  ],
+                ],
               ),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                decoration: BoxDecoration(
-                  color: isVertical ? Colors.amber.withOpacity(0.15) : Colors.red.withOpacity(0.15),
-                  borderRadius: BorderRadius.circular(4),
-                  border: Border.all(
-                    color: isVertical ? Colors.amber : Colors.redAccent,
+              Row(
+                children: [
+                  // Quick Anchor Voice Preview Toggle Pill
+                  InkWell(
+                    onTap: _isLoadingLiveFullPreview ? null : () => _toggleFullLivePreview(withVoice: true),
+                    borderRadius: BorderRadius.circular(6),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                      margin: const EdgeInsets.only(right: 6),
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          colors: (_isLiveFullPreviewPlaying && _isPlayingVoicePreview)
+                              ? [const Color(0xFFE11D48), const Color(0xFFBE123C)]
+                              : [const Color(0xFF2563EB), const Color(0xFF1D4ED8)],
+                        ),
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (_isLoadingLiveFullPreview)
+                            const SizedBox(
+                              width: 11,
+                              height: 11,
+                              child: CircularProgressIndicator(strokeWidth: 1.8, color: Colors.white),
+                            )
+                          else
+                            Icon(
+                              (_isLiveFullPreviewPlaying && _isPlayingVoicePreview)
+                                  ? Icons.stop
+                                  : Icons.record_voice_over,
+                              size: 12,
+                              color: Colors.white,
+                            ),
+                          const SizedBox(width: 4),
+                          Text(
+                            (_isLiveFullPreviewPlaying && _isPlayingVoicePreview) ? 'Stop Voice' : '+Voice',
+                            style: const TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold),
+                          ),
+                        ],
+                      ),
+                    ),
                   ),
-                ),
-                child: Text(
-                  isVertical ? '9:16 VERTICAL' : '16:9 LANDSCAPE',
-                  style: TextStyle(
-                    color: isVertical ? Colors.amber : Colors.redAccent,
-                    fontSize: 10,
-                    fontWeight: FontWeight.bold,
+                  InkWell(
+                    onTap: () => _setAspectRatio(isVertical ? "16:9" : "9:16"),
+                    borderRadius: BorderRadius.circular(6),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          colors: isVertical
+                              ? [const Color(0xFFF59E0B).withOpacity(0.25), const Color(0xFFD97706).withOpacity(0.15)]
+                              : [const Color(0xFFE11D48).withOpacity(0.25), const Color(0xFF9F1239).withOpacity(0.15)],
+                        ),
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(
+                          color: isVertical ? Colors.amber : Colors.redAccent,
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            isVertical ? '9:16 VERTICAL' : '16:9 LANDSCAPE',
+                            style: TextStyle(
+                              color: isVertical ? Colors.amber : Colors.redAccent,
+                              fontSize: 10,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                          const SizedBox(width: 3),
+                          Icon(
+                            Icons.swap_horiz,
+                            size: 13,
+                            color: isVertical ? Colors.amber : Colors.redAccent,
+                          ),
+                        ],
+                      ),
+                    ),
                   ),
-                ),
+                ],
               ),
             ],
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 8),
 
-          // Live WebView Monitor (Exact 16:9 or 9:16 layout)
+          // Live WebView + Native Drag/Crop Monitor (NO black background!)
           Center(
             child: ClipRRect(
               borderRadius: BorderRadius.circular(8),
               child: Container(
-                color: Colors.black,
+                color: const Color(0xFF3A0308),
                 constraints: BoxConstraints(
-                  maxHeight: isVertical ? 420 : 220,
+                  maxHeight: isVertical ? 245 : 192,
                 ),
                 child: AspectRatio(
                   aspectRatio: monitorRatio,
@@ -1558,74 +1842,116 @@ class _StudioScreenState extends State<StudioScreen> {
                       final resolved = _resolvePlayheadClip();
                       final activeClip = _timelineClips[resolved.index];
 
-                      // Exact video frame box matching export 1:1
+                      // Exact video frame box matching export 1:1 (including user drag offset!)
                       double frameL, frameT, frameW, frameH;
-                      if (!isVertical) {
+                      if (_config.frameScale >= 250.0) {
+                        frameL = 0;
+                        frameT = 0;
+                        frameW = monW;
+                        frameH = monH;
+                      } else if (!isVertical) {
                         final layout = OverlayRendererService.calculateFrameLayout(_config);
-                        frameL = layout.x * (monW / 1920.0);
-                        frameT = layout.y * (monH / 1080.0);
+                        frameL = (layout.x * (monW / 1920.0)) + (_mainOffsetX * monW);
+                        frameT = (layout.y * (monH / 1080.0)) + (_mainOffsetY * monH);
                         frameW = layout.w * (monW / 1920.0);
                         frameH = layout.h * (monH / 1080.0);
                       } else {
-                        final topB = _config.enableTopBar ? (340.0 * monH / 1672.0) : (20.0 * monH / 1672.0);
-                        final botB = (_config.enableTicker ? 1150.0 : 1372.0) * monH / 1672.0;
-                        frameL = 0;
-                        frameT = topB;
-                        frameW = monW;
-                        frameH = math.max(40.0, botB - topB);
+                        // Exact 9:16 Portrait box matching bhopal-news-bulletin.html 1:1
+                        final scaleVal = _config.frameScale;
+                        final double topBound = _config.enableTopBar ? 340.0 : 20.0;
+                        final double bottomBound = _config.enableTicker ? 1150.0 : 1372.0;
+                        final double availH = bottomBound - topBound;
+                        final double centerY = (topBound + bottomBound) / 2.0;
+                        const double stdW = 898.0;
+                        final double stdH = math.min(717.0, availH * 0.88);
+                        double fw, fh;
+                        if (scaleVal >= 100.0) {
+                          final t = math.min(1.0, (scaleVal - 100.0) / 150.0);
+                          fw = stdW + (941.0 - stdW) * t;
+                          fh = stdH + (availH - stdH) * t;
+                        } else {
+                          final sc = math.max(0.5, scaleVal / 100.0);
+                          fw = stdW * sc;
+                          fh = stdH * sc;
+                        }
+                        final fx = (941.0 - fw) / 2.0;
+                        final fy = centerY - (fh / 2.0);
+                        frameL = (fx * (monW / 941.0)) + (_mainOffsetX * monW);
+                        frameT = (fy * (monH / 1672.0)) + (_mainOffsetY * monH);
+                        frameW = fw * (monW / 941.0);
+                        frameH = fh * (monH / 1672.0);
                       }
 
                       final crop = activeClip.cropRect;
+                      final mediaFit = _config.frameScale >= 250.0 ? BoxFit.cover : BoxFit.contain;
+
+                      Widget applyCropExact(Widget rawChild) {
+                        if (!activeClip.hasCrop) return rawChild;
+                        final cw = crop.width.clamp(0.15, 1.0);
+                        final ch = crop.height.clamp(0.15, 1.0);
+                        final ax = cw >= 0.999 ? 0.0 : ((crop.left / (1.0 - cw)) * 2.0 - 1.0).clamp(-1.0, 1.0);
+                        final ay = ch >= 0.999 ? 0.0 : ((crop.top / (1.0 - ch)) * 2.0 - 1.0).clamp(-1.0, 1.0);
+                        return ClipRect(
+                          child: Align(
+                            alignment: Alignment(ax, ay),
+                            widthFactor: cw,
+                            heightFactor: ch,
+                            child: rawChild,
+                          ),
+                        );
+                      }
+
                       Widget mediaWidget;
                       if (activeClip.isImage) {
-                        mediaWidget = Image.file(File(activeClip.path), fit: BoxFit.contain);
-                      } else if (_previewVideoController != null && _previewVideoController!.value.isInitialized) {
                         mediaWidget = FittedBox(
-                          fit: BoxFit.contain,
-                          child: SizedBox(
-                            width: _previewVideoController!.value.size.width,
-                            height: _previewVideoController!.value.size.height,
-                            child: VideoPlayer(_previewVideoController!),
+                          fit: mediaFit,
+                          child: applyCropExact(Image.file(File(activeClip.path))),
+                        );
+                      } else if (_previewVideoController != null && _previewVideoController!.value.isInitialized) {
+                        final ar = _previewVideoController!.value.aspectRatio > 0
+                            ? _previewVideoController!.value.aspectRatio
+                            : (16 / 9);
+                        mediaWidget = FittedBox(
+                          fit: mediaFit,
+                          child: applyCropExact(
+                            SizedBox(
+                              width: 300.0 * ar,
+                              height: 300.0,
+                              child: VideoPlayer(_previewVideoController!),
+                            ),
                           ),
                         );
                       } else {
                         mediaWidget = const Center(child: CircularProgressIndicator(color: Colors.amber));
                       }
 
-                      // Apply real-time crop preview
-                      if (activeClip.hasCrop) {
-                        mediaWidget = ClipRect(
-                          child: Align(
-                            alignment: Alignment(
-                              (crop.left + crop.width / 2 - 0.5) * 2,
-                              (crop.top + crop.height / 2 - 0.5) * 2,
-                            ),
-                            widthFactor: crop.width.clamp(0.15, 1.0),
-                            heightFactor: crop.height.clamp(0.15, 1.0),
-                            child: mediaWidget,
-                          ),
-                        );
-                      }
-
                       return Stack(
                         fit: StackFit.expand,
                         children: [
-                          // Layer 1: Background Waves (16:9 Glossy Red / 9:16 Waves)
-                          if (_config.frameScale < 250.0)
-                            Image.asset(
-                              isVertical ? 'assets/web/waves.png' : 'assets/web/Glossy Red News Waves.png',
-                              fit: BoxFit.cover,
-                            ),
+                          // Layer 1: Background Waves ALWAYS present behind video (zero black!)
+                          Image.asset(
+                            isVertical ? 'assets/web/waves.png' : 'assets/web/Glossy Red News Waves.png',
+                            fit: BoxFit.cover,
+                          ),
 
-                          // Layer 2: Real-Time Native Video/Photo + Crop inside exact frame
+                          // Layer 2: Draggable Main Video/Photo + Crop inside exact frame
                           Positioned(
                             left: frameL,
                             top: frameT,
                             width: frameW,
                             height: frameH,
-                            child: Container(
-                              color: Colors.black54,
-                              child: Center(child: mediaWidget),
+                            child: GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onPanUpdate: (details) {
+                                if (_config.frameScale >= 250.0) return;
+                                setState(() {
+                                  _mainOffsetX = (_mainOffsetX + details.delta.dx / monW).clamp(-0.45, 0.45);
+                                  _mainOffsetY = (_mainOffsetY + details.delta.dy / monH).clamp(-0.45, 0.45);
+                                });
+                              },
+                              child: ClipRect(
+                                child: Center(child: mediaWidget),
+                              ),
                             ),
                           ),
 
@@ -1634,37 +1960,47 @@ class _StudioScreenState extends State<StudioScreen> {
                             child: WebViewWidget(controller: _webViewController),
                           ),
 
-                          // Layer 4: Draggable PiP Layer (drag anywhere on monitor!)
+                          // Layer 4: Draggable PiP Layer (drag anywhere on full canvas!)
                           if (_pipLayerPath != null)
                             Positioned(
-                              left: frameL + (_pipX.clamp(0.0, 0.85) * frameW),
-                              top: frameT + (_pipY.clamp(0.0, 0.85) * frameH),
-                              width: frameW * _pipScale.clamp(0.12, 0.70),
-                              height: frameH * _pipScale.clamp(0.12, 0.70),
+                              left: _pipX.clamp(0.0, 1.0 - _pipW) * monW,
+                              top: _pipY.clamp(0.0, 1.0 - _pipH) * monH,
+                              width: monW * _pipW.clamp(0.10, 0.85),
+                              height: monH * _pipH.clamp(0.10, 0.85),
                               child: GestureDetector(
+                                behavior: HitTestBehavior.opaque,
                                 onPanUpdate: (details) {
                                   setState(() {
-                                    _pipX = (_pipX + details.delta.dx / frameW).clamp(0.0, 1.0 - _pipScale);
-                                    _pipY = (_pipY + details.delta.dy / frameH).clamp(0.0, 1.0 - _pipScale);
+                                    _pipX = (_pipX + details.delta.dx / monW).clamp(0.0, 1.0 - _pipW);
+                                    _pipY = (_pipY + details.delta.dy / monH).clamp(0.0, 1.0 - _pipH);
                                   });
                                 },
                                 child: Container(
                                   decoration: BoxDecoration(
-                                    border: Border.all(color: Colors.purpleAccent, width: 2),
+                                    border: Border.all(color: Colors.purpleAccent, width: 1.8),
                                     borderRadius: BorderRadius.circular(4),
-                                    color: Colors.black87,
                                   ),
-                                  child: TimelineClip.isImagePath(_pipLayerPath!)
-                                      ? Image.file(File(_pipLayerPath!), fit: BoxFit.cover)
-                                      : const Center(
-                                          child: Column(
-                                            mainAxisSize: MainAxisSize.min,
-                                            children: [
-                                              Icon(Icons.layers, color: Colors.purpleAccent, size: 18),
-                                              Text('PiP Video', style: TextStyle(color: Colors.white, fontSize: 9)),
-                                            ],
-                                          ),
-                                        ),
+                                  child: ClipRRect(
+                                    borderRadius: BorderRadius.circular(3),
+                                    child: TimelineClip.isImagePath(_pipLayerPath!)
+                                        ? Image.file(File(_pipLayerPath!), fit: BoxFit.contain)
+                                        : (_pipVideoController != null && _pipVideoController!.value.isInitialized
+                                            ? Center(
+                                                child: AspectRatio(
+                                                  aspectRatio: _pipVideoController!.value.aspectRatio > 0
+                                                      ? _pipVideoController!.value.aspectRatio
+                                                      : (16 / 9),
+                                                  child: VideoPlayer(_pipVideoController!),
+                                                ),
+                                              )
+                                            : const Center(
+                                                child: SizedBox(
+                                                  width: 14,
+                                                  height: 14,
+                                                  child: CircularProgressIndicator(strokeWidth: 2, color: Colors.purpleAccent),
+                                                ),
+                                              )),
+                                  ),
                                 ),
                               ),
                             ),
@@ -1677,73 +2013,139 @@ class _StudioScreenState extends State<StudioScreen> {
             ),
           ),
 
-          // InShot-Style Playhead Transport Bar (Play/Pause + Scrub Slider + Exact Split)
+          // InShot-Style Filmstrip Timeline with Vertical Line Playhead + Instant Play/Pause + Split
           if (_timelineClips.isNotEmpty) ...[
-            const SizedBox(height: 10),
+            const SizedBox(height: 8),
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
               decoration: BoxDecoration(
-                color: const Color(0xFF0F172A),
-                borderRadius: BorderRadius.circular(8),
-                border: Border.all(color: Colors.white12),
+                color: const Color(0xFF090E1B),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: const Color(0xFF26344E)),
               ),
               child: Row(
                 children: [
-                  IconButton(
-                    padding: EdgeInsets.zero,
-                    constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
-                    icon: _isLoadingLiveFullPreview
-                        ? const SizedBox(
-                            width: 18,
-                            height: 18,
-                            child: CircularProgressIndicator(strokeWidth: 2, color: Colors.amber),
-                          )
-                        : Icon(
-                            _isLiveFullPreviewPlaying ? Icons.pause_circle_filled : Icons.play_circle_filled,
-                            color: _isLiveFullPreviewPlaying ? Colors.redAccent : Colors.amber,
-                            size: 28,
-                          ),
-                    onPressed: _isLoadingLiveFullPreview ? null : _toggleFullLivePreview,
-                  ),
-                  Text(
-                    '${_playheadSec.toStringAsFixed(1)}s',
-                    style: const TextStyle(color: Colors.amber, fontSize: 11, fontWeight: FontWeight.bold),
-                  ),
-                  Expanded(
-                    child: Slider(
-                      value: _playheadSec.clamp(0.0, math.max(0.1, _selectedVideoDuration)),
-                      min: 0.0,
-                      max: math.max(0.1, _selectedVideoDuration),
-                      activeColor: Colors.amber,
-                      inactiveColor: Colors.white24,
-                      onChanged: (v) {
-                        if (_isLiveFullPreviewPlaying) _stopFullLivePreview();
-                        setState(() => _playheadSec = v);
-                        _syncNativePreviewToPlayhead();
-                      },
+                  // Instant Play/Pause (plays raw uploaded clips immediately without waiting for TTS!)
+                  InkWell(
+                    onTap: () => _toggleFullLivePreview(withVoice: false),
+                    borderRadius: BorderRadius.circular(20),
+                    child: Container(
+                      width: 32,
+                      height: 32,
+                      decoration: BoxDecoration(
+                        color: _isLiveFullPreviewPlaying ? Colors.redAccent : Colors.amber,
+                        shape: BoxShape.circle,
+                      ),
+                      child: Icon(
+                        _isLiveFullPreviewPlaying ? Icons.pause : Icons.play_arrow,
+                        color: _isLiveFullPreviewPlaying ? Colors.white : Colors.black,
+                        size: 20,
+                      ),
                     ),
                   ),
+                  const SizedBox(width: 6),
                   Text(
-                    '${_selectedVideoDuration.toStringAsFixed(1)}s',
-                    style: const TextStyle(color: Colors.white54, fontSize: 11),
+                    '${_playheadSec.toStringAsFixed(1)}s',
+                    style: const TextStyle(color: Colors.amber, fontSize: 10, fontWeight: FontWeight.bold),
+                  ),
+                  const SizedBox(width: 6),
+
+                  // InShot Continuous Filmstrip + 2px Vertical Playhead Line (NO Material Slider circle!)
+                  Expanded(
+                    child: LayoutBuilder(
+                      builder: (context, stripConstraints) {
+                        final totalW = stripConstraints.maxWidth;
+                        final maxDur = math.max(0.1, _selectedVideoDuration);
+                        final frac = (_playheadSec / maxDur).clamp(0.0, 1.0);
+                        final double lineX = (frac * totalW).clamp(0.0, math.max(0.0, totalW - 3.0)).toDouble();
+
+                        void scrubAt(double localDx) {
+                          if (_isLiveFullPreviewPlaying) _stopFullLivePreview();
+                          final f = (localDx / math.max(1.0, totalW)).clamp(0.0, 1.0);
+                          setState(() => _playheadSec = f * maxDur);
+                          _syncNativePreviewToPlayhead();
+                        }
+
+                        return GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTapDown: (d) => scrubAt(d.localPosition.dx),
+                          onHorizontalDragUpdate: (d) => scrubAt(d.localPosition.dx),
+                          child: SizedBox(
+                            height: 40,
+                            child: Stack(
+                              alignment: Alignment.centerLeft,
+                              children: [
+                                ClipRRect(
+                                  borderRadius: BorderRadius.circular(6),
+                                  child: Container(
+                                    height: 34,
+                                    width: totalW,
+                                    color: const Color(0xFF162033),
+                                    child: _timelineThumbFrames.isNotEmpty
+                                        ? Row(
+                                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                                            children: _timelineThumbFrames
+                                                .map((p) => Expanded(
+                                                      child: Container(
+                                                        decoration: const BoxDecoration(
+                                                          border: Border(
+                                                            right: BorderSide(color: Colors.black54, width: 0.8),
+                                                          ),
+                                                        ),
+                                                        child: Image.file(
+                                                          File(p),
+                                                          fit: BoxFit.cover,
+                                                          gaplessPlayback: true,
+                                                          cacheWidth: 160,
+                                                        ),
+                                                      ),
+                                                    ))
+                                                .toList(),
+                                          )
+                                        : const Center(
+                                            child: Text('Loading frames...',
+                                                style: TextStyle(color: Colors.white38, fontSize: 10)),
+                                          ),
+                                  ),
+                                ),
+                                // Crisp 2.5px Vertical Playhead Line
+                                Positioned(
+                                  left: lineX,
+                                  top: 0,
+                                  bottom: 0,
+                                  child: Container(
+                                    width: 2.5,
+                                    decoration: BoxDecoration(
+                                      color: Colors.white,
+                                      borderRadius: BorderRadius.circular(2),
+                                      boxShadow: const [BoxShadow(color: Colors.amber, blurRadius: 4)],
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    ),
                   ),
                   const SizedBox(width: 6),
                   InkWell(
                     onTap: () => _splitClipAt(_selectedClipIndex),
                     borderRadius: BorderRadius.circular(6),
                     child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
                       decoration: BoxDecoration(
-                        color: Colors.white10,
+                        color: Colors.amber.withOpacity(0.16),
                         borderRadius: BorderRadius.circular(6),
-                        border: Border.all(color: Colors.amber.withOpacity(0.5)),
+                        border: Border.all(color: Colors.amber.withOpacity(0.7)),
                       ),
                       child: const Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          Icon(Icons.content_cut, color: Colors.amber, size: 14),
-                          SizedBox(width: 4),
-                          Text('Split', style: TextStyle(color: Colors.amber, fontSize: 11, fontWeight: FontWeight.bold)),
+                          Icon(Icons.content_cut, color: Colors.amber, size: 13),
+                          SizedBox(width: 3),
+                          Text('Split', style: TextStyle(color: Colors.amber, fontSize: 10, fontWeight: FontWeight.bold)),
                         ],
                       ),
                     ),
@@ -1752,15 +2154,32 @@ class _StudioScreenState extends State<StudioScreen> {
               ),
             ),
           ],
+        ],
+      ),
+    );
+  }
 
-          const SizedBox(height: 12),
+  // Step 1: Media Files Card
+  Widget _buildStep1Card() {
+    return Container(
+      decoration: BoxDecoration(
+        color: const Color(0xFF111827),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: const Color(0xFF243049)),
+      ),
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _buildStepHeader("1", "Video Footage & Channel Logo"),
+          const SizedBox(height: 10),
 
-          // Video Footage Screen Size Slider (70% - 250%) directly below monitor
+          // Video Footage Screen Size Slider (placed neatly inside Media Tab!)
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              const Text("📺 Video Footage Screen Size",
-                  style: TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.bold)),
+              const Text("📺 Footage Frame Size",
+                  style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold)),
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                 decoration: BoxDecoration(
@@ -1768,8 +2187,8 @@ class _StudioScreenState extends State<StudioScreen> {
                   borderRadius: BorderRadius.circular(4),
                 ),
                 child: Text(
-                  "${_config.frameScale.toInt()}% ${_config.frameScale == 100 ? '(Default)' : (_config.frameScale >= 250 ? '(Full Screen)' : (_config.frameScale >= 180 ? '(Wide)' : '(Compact)'))}",
-                  style: const TextStyle(color: Colors.amber, fontWeight: FontWeight.bold, fontSize: 11),
+                  "${_config.frameScale.toInt()}% ${_config.frameScale == 100 ? '(Default)' : (_config.frameScale >= 250 ? '(Full)' : (_config.frameScale >= 180 ? '(Wide)' : '(Compact)'))}",
+                  style: const TextStyle(color: Colors.amber, fontWeight: FontWeight.bold, fontSize: 10),
                 ),
               ),
             ],
@@ -1785,34 +2204,7 @@ class _StudioScreenState extends State<StudioScreen> {
               _syncConfigToWeb();
             },
           ),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: const [
-              Text("70% (Compact)", style: TextStyle(color: Colors.white38, fontSize: 10)),
-              Text("100% (Default)", style: TextStyle(color: Colors.white38, fontSize: 10)),
-              Text("180% (Wide)", style: TextStyle(color: Colors.white38, fontSize: 10)),
-              Text("250% (Full Screen)", style: TextStyle(color: Colors.white38, fontSize: 10)),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-
-  // Step 1: Media Files Card
-  Widget _buildStep1Card() {
-    return Container(
-      decoration: BoxDecoration(
-        color: const Color(0xFF1E293B),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: const Color(0xFF334155)),
-      ),
-      padding: const EdgeInsets.all(16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          _buildStepHeader("1", "Video Footage & Channel Logo"),
-          const SizedBox(height: 14),
+          const SizedBox(height: 6),
 
           // Background Video Footage Section (Multi-Clip Support)
           Row(
@@ -2010,66 +2402,43 @@ class _StudioScreenState extends State<StudioScreen> {
             ),
 
             const SizedBox(height: 10),
-            // Optional PiP / Layer Overlay (2nd Video or Photo)
+            // Clean 1-line PiP / Overlay Layer Control
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
               decoration: BoxDecoration(
                 color: const Color(0xFF0F172A),
                 borderRadius: BorderRadius.circular(8),
                 border: Border.all(color: Colors.purpleAccent.withOpacity(0.4)),
               ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+              child: Row(
                 children: [
-                  Row(
-                    children: [
-                      const Icon(Icons.layers, color: Colors.purpleAccent, size: 18),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          _pipLayerName != null
-                              ? 'PiP Layer: $_pipLayerName (Drag on Monitor to Move)'
-                              : 'Optional PiP / B-Roll Layer (Video or Photo)',
-                          style: const TextStyle(color: Colors.white70, fontSize: 11),
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
-                      if (_pipLayerPath != null)
-                        IconButton(
-                          icon: const Icon(Icons.close, color: Colors.redAccent, size: 16),
-                          padding: EdgeInsets.zero,
-                          constraints: const BoxConstraints(),
-                          onPressed: _clearPipLayer,
-                        )
-                      else
-                        TextButton(
-                          onPressed: _pickPipLayer,
-                          style: TextButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 8)),
-                          child: const Text('Add Layer', style: TextStyle(color: Colors.purpleAccent, fontSize: 11)),
-                        ),
-                    ],
+                  const Icon(Icons.layers, color: Colors.purpleAccent, size: 18),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      _pipLayerName ?? 'Add PiP / B-Roll Layer (Optional)',
+                      style: const TextStyle(color: Colors.white70, fontSize: 11),
+                      overflow: TextOverflow.ellipsis,
+                    ),
                   ),
                   if (_pipLayerPath != null) ...[
-                    const SizedBox(height: 4),
-                    Row(
-                      children: [
-                        Text(
-                          'PiP Size: ${(_pipScale * 100).round()}%',
-                          style: const TextStyle(color: Colors.purpleAccent, fontSize: 11),
-                        ),
-                        Expanded(
-                          child: Slider(
-                            value: _pipScale.clamp(0.15, 0.65),
-                            min: 0.15,
-                            max: 0.65,
-                            divisions: 20,
-                            activeColor: Colors.purpleAccent,
-                            onChanged: (v) => setState(() => _pipScale = v),
-                          ),
-                        ),
-                      ],
+                    TextButton(
+                      onPressed: _showPipAdjustDialog,
+                      style: TextButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 8)),
+                      child: const Text('Adjust Pos/Size', style: TextStyle(color: Colors.amber, fontSize: 11, fontWeight: FontWeight.bold)),
                     ),
-                  ],
+                    IconButton(
+                      icon: const Icon(Icons.close, color: Colors.redAccent, size: 16),
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(),
+                      onPressed: _clearPipLayer,
+                    ),
+                  ] else
+                    TextButton(
+                      onPressed: _pickPipLayer,
+                      style: TextButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 8)),
+                      child: const Text('+ Add Layer', style: TextStyle(color: Colors.purpleAccent, fontSize: 11, fontWeight: FontWeight.bold)),
+                    ),
                 ],
               ),
             ),
@@ -2194,7 +2563,7 @@ class _StudioScreenState extends State<StudioScreen> {
                         child: Container(
                           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
                           decoration: BoxDecoration(
-                            color: const Color(0xFF1E293B),
+                            color: const Color(0xFF111827),
                             borderRadius: BorderRadius.circular(6),
                             border: Border.all(
                               color: _introVideoPath != null ? Colors.green : const Color(0xFF475569),
@@ -2238,7 +2607,7 @@ class _StudioScreenState extends State<StudioScreen> {
                         child: Container(
                           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
                           decoration: BoxDecoration(
-                            color: const Color(0xFF1E293B),
+                            color: const Color(0xFF111827),
                             borderRadius: BorderRadius.circular(6),
                             border: Border.all(
                               color: _outroVideoPath != null ? Colors.green : const Color(0xFF475569),
@@ -2287,9 +2656,9 @@ class _StudioScreenState extends State<StudioScreen> {
   Widget _buildStep2Card() {
     return Container(
       decoration: BoxDecoration(
-        color: const Color(0xFF1E293B),
+        color: const Color(0xFF111827),
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: const Color(0xFF334155)),
+        border: Border.all(color: const Color(0xFF243049)),
       ),
       padding: const EdgeInsets.all(16),
       child: Column(
@@ -2364,68 +2733,14 @@ class _StudioScreenState extends State<StudioScreen> {
               decoration: BoxDecoration(
                 color: const Color(0xFF0F172A),
                 borderRadius: BorderRadius.circular(8),
-                border: Border.all(color: const Color(0xFF334155)),
+                border: Border.all(color: const Color(0xFF243049)),
               ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      const Text(
-                        "AI Script & Elements Writer",
-                        style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12),
-                      ),
-                      Row(
-                        children: [
-                          IconButton(
-                            icon: const Icon(Icons.vpn_key_rounded, size: 16, color: Colors.amber),
-                            tooltip: "Custom API Key Settings",
-                            padding: const EdgeInsets.only(right: 6),
-                            constraints: const BoxConstraints(),
-                            onPressed: _showApiKeyDialog,
-                          ),
-                          Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                            decoration: BoxDecoration(
-                              color: const Color(0xFF1E293B),
-                              borderRadius: BorderRadius.circular(4),
-                              border: Border.all(color: const Color(0xFF334155)),
-                            ),
-                            child: DropdownButtonHideUnderline(
-                              child: DropdownButton<String>(
-                                value: _selectedAiModel,
-                                dropdownColor: const Color(0xFF0F172A),
-                                isDense: true,
-                                style: const TextStyle(color: Colors.white, fontSize: 11),
-                                items: const [
-                                  DropdownMenuItem(
-                                    value: "qwen/qwen3.8-27b",
-                                    child: Text("Groq (Qwen 3.8 - Recommended)"),
-                                  ),
-                                  DropdownMenuItem(
-                                    value: "openai/gpt-oss-120b",
-                                    child: Text("Groq (GPT-OSS 120B)"),
-                                  ),
-                                  DropdownMenuItem(
-                                    value: "openai/gpt-oss-20b",
-                                    child: Text("Groq (GPT-OSS 20B)"),
-                                  ),
-                                ],
-                                onChanged: (val) {
-                                  if (val != null) {
-                                    setState(() {
-                                      _selectedAiModel = val;
-                                      _selectedAiProvider = "groq";
-                                    });
-                                  }
-                                },
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ],
+                  const Text(
+                    "AI Script & Elements Writer",
+                    style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12),
                   ),
                   const SizedBox(height: 8),
                   Row(
@@ -2438,7 +2753,7 @@ class _StudioScreenState extends State<StudioScreen> {
                             hintText: "विषय लिखें (e.g. भोपाल में भारी बारिश / गधे ने मारी लात)...",
                             hintStyle: const TextStyle(color: Colors.white38, fontSize: 12),
                             filled: true,
-                            fillColor: const Color(0xFF1E293B),
+                            fillColor: const Color(0xFF111827),
                             contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
                             border: OutlineInputBorder(borderRadius: BorderRadius.circular(6), borderSide: BorderSide.none),
                           ),
@@ -2494,9 +2809,9 @@ class _StudioScreenState extends State<StudioScreen> {
 
             const SizedBox(height: 14),
 
-            // Voice Selector (All 9 Voices)
+            // Clean Anchor Voice Selector (API & IDs neatly hidden in corner ⚙️ Gear menu)
             const Text(
-              "Anchor Voice (9 Professional TV Broadcasters)",
+              "Anchor Voice (Fish Audio + Broadcasters)",
               style: TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.bold),
             ),
             const SizedBox(height: 6),
@@ -2505,22 +2820,32 @@ class _StudioScreenState extends State<StudioScreen> {
               decoration: BoxDecoration(
                 color: const Color(0xFF0F172A),
                 borderRadius: BorderRadius.circular(8),
-                border: Border.all(color: const Color(0xFF334155)),
+                border: Border.all(color: const Color(0xFF243049)),
               ),
               child: DropdownButtonHideUnderline(
-                child: DropdownButton<String>(
-                  value: _selectedVoice,
-                  isExpanded: true,
-                  dropdownColor: const Color(0xFF0F172A),
-                  style: const TextStyle(color: Colors.white, fontSize: 13),
-                  items: kNewsVoices.map((voice) {
-                    return DropdownMenuItem<String>(
-                      value: voice.id,
-                      child: Text(voice.name, overflow: TextOverflow.ellipsis),
+                child: Builder(
+                  builder: (context) {
+                    final allVoices = _allAvailableVoices;
+                    final currentVoiceVal =
+                        allVoices.any((v) => v.id == _selectedVoice) ? _selectedVoice : allVoices.first.id;
+                    return DropdownButton<String>(
+                      value: currentVoiceVal,
+                      isExpanded: true,
+                      dropdownColor: const Color(0xFF0F172A),
+                      style: const TextStyle(color: Colors.white, fontSize: 13),
+                      items: allVoices.map((voice) {
+                        return DropdownMenuItem<String>(
+                          value: voice.id,
+                          child: Text(voice.name, overflow: TextOverflow.ellipsis),
+                        );
+                      }).toList(),
+                      onChanged: (val) {
+                        if (val != null) {
+                          setState(() => _selectedVoice = val);
+                          _saveSettings();
+                        }
+                      },
                     );
-                  }).toList(),
-                  onChanged: (val) {
-                    if (val != null) setState(() => _selectedVoice = val);
                   },
                 ),
               ),
@@ -2626,9 +2951,9 @@ class _StudioScreenState extends State<StudioScreen> {
   Widget _buildStep3Card(bool isVertical) {
     return Container(
       decoration: BoxDecoration(
-        color: const Color(0xFF1E293B),
+        color: const Color(0xFF111827),
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: const Color(0xFF334155)),
+        border: Border.all(color: const Color(0xFF243049)),
       ),
       padding: const EdgeInsets.all(16),
       child: Column(
@@ -2698,7 +3023,7 @@ class _StudioScreenState extends State<StudioScreen> {
             decoration: BoxDecoration(
               color: const Color(0xFF0F172A),
               borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: const Color(0xFF334155)),
+              border: Border.all(color: const Color(0xFF243049)),
             ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -2981,9 +3306,9 @@ class _StudioScreenState extends State<StudioScreen> {
   Widget _buildStep4Card() {
     return Container(
       decoration: BoxDecoration(
-        color: const Color(0xFF1E293B),
+        color: const Color(0xFF111827),
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: const Color(0xFF334155)),
+        border: Border.all(color: const Color(0xFF243049)),
       ),
       padding: const EdgeInsets.all(16),
       child: Column(
@@ -3012,7 +3337,7 @@ class _StudioScreenState extends State<StudioScreen> {
             decoration: BoxDecoration(
               color: const Color(0xFF0F172A),
               borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: const Color(0xFF334155)),
+              border: Border.all(color: const Color(0xFF243049)),
             ),
             child: DropdownButtonHideUnderline(
               child: DropdownButton<String>(
@@ -3075,7 +3400,7 @@ class _StudioScreenState extends State<StudioScreen> {
               decoration: BoxDecoration(
                 color: const Color(0xFF0F172A),
                 borderRadius: BorderRadius.circular(8),
-                border: Border.all(color: const Color(0xFF334155), style: BorderStyle.solid),
+                border: Border.all(color: const Color(0xFF243049), style: BorderStyle.solid),
               ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -3161,7 +3486,7 @@ class _StudioScreenState extends State<StudioScreen> {
                       style: const TextStyle(color: Colors.white, fontSize: 12),
                       decoration: InputDecoration(
                         filled: true,
-                        fillColor: const Color(0xFF1E293B),
+                        fillColor: const Color(0xFF111827),
                         contentPadding: const EdgeInsets.all(10),
                         border: OutlineInputBorder(borderRadius: BorderRadius.circular(6), borderSide: BorderSide.none),
                       ),
@@ -3182,6 +3507,38 @@ class _StudioScreenState extends State<StudioScreen> {
             ),
           ],
         ],
+      ),
+    );
+  }
+
+  Widget _buildStudioTab(int index, IconData icon, String label) {
+    final active = _activeStudioTab == index;
+    return Expanded(
+      child: InkWell(
+        onTap: () => setState(() => _activeStudioTab = index),
+        borderRadius: BorderRadius.circular(8),
+        child: Container(
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          decoration: BoxDecoration(
+            color: active ? Colors.redAccent : Colors.transparent,
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 17, color: active ? Colors.white : Colors.white60),
+              const SizedBox(height: 2),
+              Text(
+                label,
+                style: TextStyle(
+                  color: active ? Colors.white : Colors.white60,
+                  fontSize: 10,
+                  fontWeight: active ? FontWeight.bold : FontWeight.w500,
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -3228,7 +3585,7 @@ class _StudioScreenState extends State<StudioScreen> {
           Container(
             padding: const EdgeInsets.all(16),
             decoration: BoxDecoration(
-              color: const Color(0xFF1E293B),
+              color: const Color(0xFF111827),
               borderRadius: BorderRadius.circular(12),
               border: Border.all(color: Colors.redAccent.withOpacity(0.5)),
             ),
@@ -3421,7 +3778,7 @@ class _StudioScreenState extends State<StudioScreen> {
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
         decoration: BoxDecoration(
-          color: isSelected ? Colors.redAccent : const Color(0xFF1E293B),
+          color: isSelected ? Colors.redAccent : const Color(0xFF111827),
           borderRadius: BorderRadius.circular(6),
           border: Border.all(color: isSelected ? Colors.redAccent : Colors.white24),
         ),
@@ -3434,6 +3791,507 @@ class _StudioScreenState extends State<StudioScreen> {
           ),
         ),
       ),
+    );
+  }
+
+  List<NewsVoice> get _allAvailableVoices {
+    final list = List<NewsVoice>.from(kNewsVoices);
+    for (final v in _customFishVoices) {
+      final rawId = (v['id'] ?? '').trim();
+      final name = (v['name'] ?? 'Custom Voice').trim();
+      if (rawId.isEmpty) continue;
+      final prefixed = rawId.startsWith('fish:') ? rawId : 'fish:$rawId';
+      final shortId = rawId.replaceFirst('fish:', '');
+      final label = shortId.length > 8
+          ? '🐟 $name (${shortId.substring(0, 8)}...)'
+          : '🐟 $name ($shortId)';
+      if (!list.any((item) => item.id == prefixed)) {
+        list.insert(1, NewsVoice(id: prefixed, name: label, lang: 'Fish Custom'));
+      }
+    }
+    return list;
+  }
+
+  void _showFishSettingsDialog() {
+    final tokenCtrl = TextEditingController(text: _fishApiToken);
+    final aiKeyCtrl = TextEditingController(text: _apiKeyController.text);
+    final voiceNameCtrl = TextEditingController();
+    final voiceIdCtrl = TextEditingController();
+    final searchCtrl = TextEditingController(text: 'news');
+    String draftAiModel = _selectedAiModel;
+    bool obscureToken = true;
+    bool obscureAiKey = true;
+    bool isSearching = false;
+    List<Map<String, String>> fetchedModels = [];
+    String statusMsg = '';
+
+    showDialog(
+      context: context,
+      builder: (dialogCtx) {
+        return StatefulBuilder(
+          builder: (context, setModalState) {
+            final hasEnvToken = TtsService.defaultFishToken.isNotEmpty;
+            return AlertDialog(
+              backgroundColor: const Color(0xFF0F172A),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(16),
+                side: const BorderSide(color: Color(0xFF334155)),
+              ),
+              title: const Row(
+                children: [
+                  Icon(Icons.settings, color: Colors.amberAccent, size: 22),
+                  SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Studio Settings (API & Voices)',
+                      style: TextStyle(color: Colors.white, fontSize: 15.5, fontWeight: FontWeight.bold),
+                    ),
+                  ),
+                ],
+              ),
+              content: SizedBox(
+                width: double.maxFinite,
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          const Text(
+                            '1. Fish Audio API Token',
+                            style: TextStyle(color: Colors.amberAccent, fontSize: 12, fontWeight: FontWeight.bold),
+                          ),
+                          if (hasEnvToken)
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                              decoration: BoxDecoration(
+                                color: Colors.green.withOpacity(0.2),
+                                borderRadius: BorderRadius.circular(4),
+                                border: Border.all(color: Colors.greenAccent.withOpacity(0.5)),
+                              ),
+                              child: const Text('.env Active', style: TextStyle(color: Colors.greenAccent, fontSize: 10)),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        'Default Anchor: ${TtsService.resolvedDefaultAnchorLabel}',
+                        style: const TextStyle(color: Colors.white60, fontSize: 10.5),
+                      ),
+                      const SizedBox(height: 6),
+                      TextField(
+                        controller: tokenCtrl,
+                        obscureText: obscureToken,
+                        style: const TextStyle(color: Colors.white, fontSize: 12.5),
+                        decoration: InputDecoration(
+                          hintText: 'Fish_Audio_API_TOKEN (blank = .env default)',
+                          hintStyle: const TextStyle(color: Colors.white30, fontSize: 11.5),
+                          filled: true,
+                          fillColor: const Color(0xFF1E293B),
+                          contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(8),
+                            borderSide: BorderSide.none,
+                          ),
+                          suffixIcon: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              IconButton(
+                                tooltip: 'Paste',
+                                icon: const Icon(Icons.paste, color: Colors.lightBlueAccent, size: 18),
+                                onPressed: () async {
+                                  final clip = await Clipboard.getData('text/plain');
+                                  if (clip?.text != null && clip!.text!.trim().isNotEmpty) {
+                                    setModalState(() => tokenCtrl.text = clip.text!.trim());
+                                  }
+                                },
+                              ),
+                              IconButton(
+                                tooltip: obscureToken ? 'Show' : 'Hide',
+                                icon: Icon(
+                                  obscureToken ? Icons.visibility : Icons.visibility_off,
+                                  color: Colors.white54,
+                                  size: 18,
+                                ),
+                                onPressed: () => setModalState(() => obscureToken = !obscureToken),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+
+                      const SizedBox(height: 16),
+                      const Divider(color: Color(0xFF243049), height: 1),
+                      const SizedBox(height: 12),
+
+                      const Text(
+                        '2. Custom Fish Audio Voice IDs',
+                        style: TextStyle(color: Colors.lightBlueAccent, fontSize: 12, fontWeight: FontWeight.bold),
+                      ),
+                      const SizedBox(height: 6),
+                      TextField(
+                        controller: voiceNameCtrl,
+                        style: const TextStyle(color: Colors.white, fontSize: 12.5),
+                        decoration: InputDecoration(
+                          hintText: 'Anchor Name (e.g. Prime Time Male)',
+                          hintStyle: const TextStyle(color: Colors.white30),
+                          filled: true,
+                          fillColor: const Color(0xFF1E293B),
+                          contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+                          border: OutlineInputBorder(borderRadius: BorderRadius.circular(8), borderSide: BorderSide.none),
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: TextField(
+                              controller: voiceIdCtrl,
+                              style: const TextStyle(color: Colors.white, fontSize: 12.5),
+                              decoration: InputDecoration(
+                                hintText: 'Reference ID (e.g. 7f92f8af...)',
+                                hintStyle: const TextStyle(color: Colors.white30),
+                                filled: true,
+                                fillColor: const Color(0xFF1E293B),
+                                contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+                                border: OutlineInputBorder(borderRadius: BorderRadius.circular(8), borderSide: BorderSide.none),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          ElevatedButton(
+                            onPressed: () {
+                              final rawId = voiceIdCtrl.text.trim().replaceFirst('fish:', '');
+                              final name = voiceNameCtrl.text.trim().isEmpty
+                                  ? 'Custom Anchor'
+                                  : voiceNameCtrl.text.trim();
+                              if (rawId.isEmpty) {
+                                setModalState(() => statusMsg = 'Pehle Voice Reference ID dalein.');
+                                return;
+                              }
+                              setState(() {
+                                _customFishVoices.removeWhere((m) => m['id'] == rawId);
+                                _customFishVoices.insert(0, {'id': rawId, 'name': name});
+                                _selectedVoice = 'fish:$rawId';
+                              });
+                              setModalState(() {
+                                voiceNameCtrl.clear();
+                                voiceIdCtrl.clear();
+                                statusMsg = 'Voice "$name" add aur select ho gayi!';
+                              });
+                              _saveSettings();
+                            },
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: Colors.amber,
+                              foregroundColor: Colors.black,
+                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+                            ),
+                            child: const Text('Add ID', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                          ),
+                        ],
+                      ),
+
+                      if (_customFishVoices.isNotEmpty) ...[
+                        const SizedBox(height: 10),
+                        const Text(
+                          'Saved Custom Voices:',
+                          style: TextStyle(color: Colors.white70, fontSize: 11, fontWeight: FontWeight.w600),
+                        ),
+                        const SizedBox(height: 4),
+                        ..._customFishVoices.map((v) {
+                          final vId = 'fish:${v['id']}';
+                          final isActive = _selectedVoice == vId;
+                          return Container(
+                            margin: const EdgeInsets.only(bottom: 4),
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                            decoration: BoxDecoration(
+                              color: isActive ? const Color(0xFF1E3A8A) : const Color(0xFF1E293B),
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(color: isActive ? Colors.amberAccent : Colors.white12),
+                            ),
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: InkWell(
+                                    onTap: () {
+                                      setState(() => _selectedVoice = vId);
+                                      _saveSettings();
+                                      setModalState(() => statusMsg = 'Selected: ${v['name']}');
+                                    },
+                                    child: Text(
+                                      '${v['name']} (${v['id']})',
+                                      style: const TextStyle(color: Colors.white, fontSize: 11.5),
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  ),
+                                ),
+                                IconButton(
+                                  constraints: const BoxConstraints(),
+                                  padding: const EdgeInsets.all(4),
+                                  icon: const Icon(Icons.delete_outline, color: Colors.redAccent, size: 16),
+                                  onPressed: () {
+                                    setState(() {
+                                      _customFishVoices.removeWhere((m) => m['id'] == v['id']);
+                                      if (_selectedVoice == vId) _selectedVoice = 'hi-IN-MadhurNeural';
+                                    });
+                                    _saveSettings();
+                                    setModalState(() {});
+                                  },
+                                ),
+                              ],
+                            ),
+                          );
+                        }),
+                      ],
+
+                      const SizedBox(height: 14),
+                      const Divider(color: Color(0xFF243049), height: 1),
+                      const SizedBox(height: 12),
+
+                      const Text(
+                        '3. Browse Fish Audio Hindi Voices (language=hi)',
+                        style: TextStyle(color: Colors.greenAccent, fontSize: 12, fontWeight: FontWeight.bold),
+                      ),
+                      const SizedBox(height: 6),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: TextField(
+                              controller: searchCtrl,
+                              style: const TextStyle(color: Colors.white, fontSize: 12.5),
+                              decoration: InputDecoration(
+                                hintText: 'news / anchor / male (ya khali chhodein)',
+                                hintStyle: const TextStyle(color: Colors.white30, fontSize: 11),
+                                filled: true,
+                                fillColor: const Color(0xFF1E293B),
+                                contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+                                border: OutlineInputBorder(borderRadius: BorderRadius.circular(8), borderSide: BorderSide.none),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          ElevatedButton(
+                            onPressed: isSearching
+                                ? null
+                                : () async {
+                                    final key = tokenCtrl.text.trim().isNotEmpty
+                                        ? tokenCtrl.text.trim()
+                                        : TtsService.defaultFishToken;
+                                    if (key.isEmpty) {
+                                      setModalState(() => statusMsg = 'Browse karne ke liye API Token dalein.');
+                                      return;
+                                    }
+                                    setModalState(() {
+                                      isSearching = true;
+                                      statusMsg = 'Hindi Fish Audio voices load ho rahi hain...';
+                                    });
+                                    var list = await TtsService.fetchFishAudioModels(
+                                      key,
+                                      query: searchCtrl.text.trim(),
+                                      language: 'hi',
+                                    );
+                                    if (list.isEmpty && searchCtrl.text.trim().isNotEmpty) {
+                                      list = await TtsService.fetchFishAudioModels(key, query: '', language: 'hi');
+                                    }
+                                    setModalState(() {
+                                      isSearching = false;
+                                      fetchedModels = list;
+                                      statusMsg = list.isEmpty
+                                          ? 'Koi voice nahi mili — query khali rakh kar Browse karein.'
+                                          : '${list.length} Hindi voices milin! Use par tap karein.';
+                                    });
+                                  },
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: const Color(0xFF059669),
+                              foregroundColor: Colors.white,
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 11),
+                            ),
+                            child: isSearching
+                                ? const SizedBox(
+                                    width: 14,
+                                    height: 14,
+                                    child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                                  )
+                                : const Text('Browse', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                          ),
+                        ],
+                      ),
+
+                      if (fetchedModels.isNotEmpty) ...[
+                        const SizedBox(height: 8),
+                        Container(
+                          constraints: const BoxConstraints(maxHeight: 150),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF1E293B),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: ListView.separated(
+                            shrinkWrap: true,
+                            itemCount: fetchedModels.length,
+                            separatorBuilder: (_, __) => const Divider(color: Colors.white10, height: 1),
+                            itemBuilder: (_, idx) {
+                              final item = fetchedModels[idx];
+                              return ListTile(
+                                dense: true,
+                                title: Text(
+                                  item['title'] ?? 'Fish Voice',
+                                  style: const TextStyle(color: Colors.white, fontSize: 12),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                                subtitle: Text(
+                                  item['id'] ?? '',
+                                  style: const TextStyle(color: Colors.white54, fontSize: 10),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                                trailing: TextButton(
+                                  onPressed: () {
+                                    final id = item['id'] ?? '';
+                                    final title = item['title'] ?? 'Fish Voice';
+                                    if (id.isEmpty) return;
+                                    setState(() {
+                                      _customFishVoices.removeWhere((m) => m['id'] == id);
+                                      _customFishVoices.insert(0, {'id': id, 'name': title});
+                                      _selectedVoice = 'fish:$id';
+                                    });
+                                    _saveSettings();
+                                    setModalState(() => statusMsg = 'Selected "$title"!');
+                                  },
+                                  child: const Text('Use', style: TextStyle(color: Colors.amberAccent, fontSize: 11.5)),
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                      ],
+
+                      const SizedBox(height: 14),
+                      const Divider(color: Color(0xFF243049), height: 1),
+                      const SizedBox(height: 12),
+
+                      const Text(
+                        '4. AI Script Engine & API Key',
+                        style: TextStyle(color: Colors.purpleAccent, fontSize: 12, fontWeight: FontWeight.bold),
+                      ),
+                      const SizedBox(height: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF1E293B),
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: DropdownButtonHideUnderline(
+                          child: DropdownButton<String>(
+                            value: const [
+                              'llama-3.3-70b-versatile',
+                              'qwen/qwen3.8-27b',
+                              'openai/gpt-oss-120b',
+                              'openai/gpt-oss-20b',
+                              'mistral-small-latest',
+                            ].contains(draftAiModel)
+                                ? draftAiModel
+                                : 'llama-3.3-70b-versatile',
+                            isExpanded: true,
+                            dropdownColor: const Color(0xFF1E293B),
+                            style: const TextStyle(color: Colors.white, fontSize: 12),
+                            items: const [
+                              DropdownMenuItem(
+                                value: 'llama-3.3-70b-versatile',
+                                child: Text('Groq (Llama 3.3 70B - Best Hindi Anchor)'),
+                              ),
+                              DropdownMenuItem(
+                                value: 'qwen/qwen3.8-27b',
+                                child: Text('Groq (Qwen 3.8 27B)'),
+                              ),
+                              DropdownMenuItem(
+                                value: 'openai/gpt-oss-120b',
+                                child: Text('Groq (GPT-OSS 120B)'),
+                              ),
+                              DropdownMenuItem(
+                                value: 'openai/gpt-oss-20b',
+                                child: Text('Groq (GPT-OSS 20B)'),
+                              ),
+                              DropdownMenuItem(
+                                value: 'mistral-small-latest',
+                                child: Text('Mistral Small (Cloud Backup)'),
+                              ),
+                            ],
+                            onChanged: (val) {
+                              if (val != null) setModalState(() => draftAiModel = val);
+                            },
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      TextField(
+                        controller: aiKeyCtrl,
+                        obscureText: obscureAiKey,
+                        style: const TextStyle(color: Colors.white, fontSize: 12),
+                        decoration: InputDecoration(
+                          hintText: 'Optional custom Groq/Mistral API key...',
+                          hintStyle: const TextStyle(color: Colors.white30, fontSize: 11),
+                          filled: true,
+                          fillColor: const Color(0xFF1E293B),
+                          contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+                          border: OutlineInputBorder(borderRadius: BorderRadius.circular(8), borderSide: BorderSide.none),
+                          suffixIcon: IconButton(
+                            icon: Icon(
+                              obscureAiKey ? Icons.visibility : Icons.visibility_off,
+                              color: Colors.white54,
+                              size: 18,
+                            ),
+                            onPressed: () => setModalState(() => obscureAiKey = !obscureAiKey),
+                          ),
+                        ),
+                      ),
+
+                      if (statusMsg.isNotEmpty) ...[
+                        const SizedBox(height: 8),
+                        Text(
+                          statusMsg,
+                          style: const TextStyle(color: Colors.amberAccent, fontSize: 11.5),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.of(dialogCtx).pop(),
+                  child: const Text('Cancel', style: TextStyle(color: Colors.white54)),
+                ),
+                ElevatedButton(
+                  onPressed: () async {
+                    final enteredFish = tokenCtrl.text.trim();
+                    setState(() {
+                      _fishApiToken = enteredFish.isNotEmpty ? enteredFish : TtsService.defaultFishToken;
+                      _selectedAiModel = draftAiModel;
+                      _selectedAiProvider = draftAiModel.contains('mistral') ? 'mistral' : 'groq';
+                      _apiKeyController.text = aiKeyCtrl.text.trim();
+                    });
+                    await _saveSettings();
+                    if (dialogCtx.mounted) Navigator.of(dialogCtx).pop();
+                    if (mounted) {
+                      ScaffoldMessenger.of(this.context).showSnackBar(
+                        const SnackBar(
+                          content: Text('Settings & Voices saved!'),
+                          backgroundColor: Colors.green,
+                        ),
+                      );
+                    }
+                  },
+                  style: ElevatedButton.styleFrom(backgroundColor: Colors.redAccent),
+                  child: const Text('Save Settings', style: TextStyle(color: Colors.white)),
+                ),
+              ],
+            );
+          },
+        );
+      },
     );
   }
 }

@@ -60,7 +60,6 @@ if exist "%~dp0android\app\release.jks" copy /Y "%~dp0android\app\release.jks" "
 
 findstr /c:"flutter.minSdkVersion=24" "%~dp0clean_local\android\local.properties" >nul 2>nul
 if %errorlevel% neq 0 (
-    echo.>>"%~dp0clean_local\android\local.properties"
     echo flutter.minSdkVersion=24>>"%~dp0clean_local\android\local.properties"
     echo flutter.compileSdkVersion=34>>"%~dp0clean_local\android\local.properties"
     echo flutter.targetSdkVersion=34>>"%~dp0clean_local\android\local.properties"
@@ -73,7 +72,21 @@ echo.
 echo [*] Available Devices:
 call flutter devices
 echo.
+set "ENV_SRC=%~dp0..\.env"
+set "TEMP_ENV_JSON=%TEMP%\shreenews_fish_env.json"
+if exist "%TEMP_ENV_JSON%" del /q "%TEMP_ENV_JSON%" >nul 2>nul
+if exist "%ENV_SRC%" (
+    powershell -NoProfile -Command "$f=$env:ENV_SRC; if (Test-Path $f) { foreach ($line in Get-Content $f) { if ($line -match '^\s*(Fish_Audio_API_TOKEN|FISH_AUDIO_API_TOKEN)\s*=\s*(.+)$') { $val=$matches[2].Trim().Trim([char]34).Trim([char]39); if ($val.Length -gt 0) { $j = @{ Fish_Audio_API_TOKEN = $val } | ConvertTo-Json -Compress; [System.IO.File]::WriteAllText($env:TEMP_ENV_JSON, $j); break } } } }"
+)
+
+echo.
 echo [*] Phone USB (USB Debugging ON) ya Wireless Debugging se connect hona chahiye.
 echo [*] Running directly on phone (Hot Reload ke liye terminal me 'r' dabayein)...
-call flutter run
+if exist "%TEMP_ENV_JSON%" (
+    echo [*] .env Fish_Audio_API_TOKEN detected — injecting into app build...
+    call flutter run --dart-define-from-file="%TEMP_ENV_JSON%"
+    del /q "%TEMP_ENV_JSON%" >nul 2>nul
+) else (
+    call flutter run
+)
 pause

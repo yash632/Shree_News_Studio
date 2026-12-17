@@ -39,6 +39,10 @@ body{
   position:absolute;
 }
 .poster{position:relative;width:941px;height:1672px;overflow:hidden;font-family:'Hind','Noto Sans Devanagari',sans-serif;background:#800101 url('waves.png') no-repeat center center / cover}
+body.transparent-bg .poster, body.transparent-bg .redBg { background: transparent !important; }
+@keyframes subMarquee { 0% { transform: translateX(0); } 100% { transform: translateX(-50%); } }
+.sub-scroll-track { display: inline-block; white-space: nowrap; animation: subMarquee 16s linear infinite; }
+.sub-scroll-track span { padding-right: 90px; }
 .a{position:absolute}
 /* text: left + vertical-centre are exact; font-size auto-fits to data-w (px width) */
 .t{position:absolute;white-space:nowrap;transform:translateY(-50%);line-height:1.15;font-weight:700;z-index:20}
@@ -278,8 +282,17 @@ function setPreviewData(data){
   var subBox=document.querySelector('.sub');
   var hasSub = data.subtitle && data.subtitle.trim();
   if(sub) {
-    sub.textContent = hasSub ? data.subtitle.trim() : '';
+    var cleanSub = hasSub ? data.subtitle.trim() : '';
     sub.style.display = hasSub ? '' : 'none';
+    sub.style.overflow = 'hidden';
+    sub.style.maxWidth = '860px';
+    sub.textContent = cleanSub;
+    fitText();
+    if (hasSub && sub.scrollWidth > 855) {
+      sub.style.width = '860px';
+      sub.style.textAlign = 'left';
+      sub.innerHTML = '<div class="sub-scroll-track"><span>' + cleanSub + '</span><span>' + cleanSub + '</span></div>';
+    }
   }
   if(subBox) {
     subBox.style.display = hasSub ? '' : 'none';

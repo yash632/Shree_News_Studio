@@ -10,6 +10,15 @@ import 'package:path_provider/path_provider.dart';
 import 'package:http/http.dart' as http;
 
 class TtsService {
+  static const String _kEnvFishTokenA = String.fromEnvironment('Fish_Audio_API_TOKEN');
+  static const String _kEnvFishTokenB = String.fromEnvironment('FISH_AUDIO_API_TOKEN');
+  static String get defaultFishToken =>
+      _kEnvFishTokenA.isNotEmpty ? _kEnvFishTokenA : _kEnvFishTokenB;
+
+  static final Map<String, String> _ttsCache = {};
+  static String get resolvedDefaultAnchorLabel =>
+      'Viraj (Male) / Nisha (Female) - Verified Hindi Studio';
+
   // Official Microsoft Edge Neural TTS endpoint key & trusted token
   static const String endpointKey = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
   static const String trustedClientToken = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
@@ -38,22 +47,109 @@ class TtsService {
         "${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}:${now.second.toString().padLeft(2, '0')}Z";
   }
 
-  /// Generates natural Hindi speech audio.
-  /// Retries the SAME TTS voice and speed parameters on transient failure
-  /// instead of silently falling back to a different 1.0x voice.
+  /// Strips Fish Audio inline emotion/delivery tags like [serious], [urgent], <whisper>
+  /// when synthesizing with non-Fish engines (Edge TTS / Google TTS).
+  static String stripEmotionTags(String input) {
+    return input
+        .replaceAll(RegExp(r'\[[^\]]{1,120}\]'), ' ')
+        .replaceAll(RegExp(r'</?[a-zA-Z0-9_-]{1,35}>'), ' ')
+        .replaceAll(RegExp(r'\s+([।,.!?;:])'), r'$1')
+        .replaceAll(RegExp(r'\s{2,}'), ' ')
+        .trim();
+  }
+
+  /// Queries public Fish Audio voice models filtered by [language], [query], and [tag].
+  static Future<List<Map<String, String>>> fetchFishAudioModels(
+    String apiKey, {
+    String query = 'news',
+    String language = 'hi',
+    String tag = '',
+  }) async {
+    final token = apiKey.trim();
+    if (token.isEmpty) return [];
+    try {
+      final params = <String, String>{
+        'page_size': '20',
+        'sort_by': 'task_count',
+      };
+      if (language.trim().isNotEmpty) params['language'] = language.trim();
+      if (query.trim().isNotEmpty) params['title'] = query.trim();
+      if (tag.trim().isNotEmpty) params['tag'] = tag.trim();
+      final uri = Uri.https('api.fish.audio', '/model', params);
+      final res = await http.get(
+        uri,
+        headers: {'Authorization': 'Bearer $token'},
+      ).timeout(const Duration(seconds: 12));
+      if (res.statusCode == 200) {
+        final decoded = jsonDecode(utf8.decode(res.bodyBytes));
+        final items = (decoded['items'] as List?) ?? [];
+        return items.map((m) {
+          final id = (m['_id'] ?? m['id'] ?? '').toString();
+          final title = (m['title'] ?? 'Fish Voice').toString();
+          final desc = (m['description'] ?? '').toString();
+          return {'id': id, 'title': title, 'description': desc};
+        }).where((e) => e['id']!.isNotEmpty).toList();
+      }
+    } catch (_) {}
+    return [];
+  }
+
+  /// Generates natural Hindi speech audio (with instant reuse cache for repeated previews).
+  /// Supports fast Edge Neural Hindi human anchors, Google Studio Hindi, and Fish Audio (`fish:<id>`).
   static Future<String> generateSpeech({
     required String text,
     String voice = 'hi-IN-MadhurNeural',
     double speed = 1.0,
     String? backendUrl,
+    String? fishApiKey,
   }) async {
-    if (text.trim().isEmpty) {
+    final trimmedText = text.trim();
+    if (trimmedText.isEmpty) {
       throw Exception('TTS text cannot be empty.');
+    }
+
+    // Instant cache lookup so Voice Preview -> Live Preview -> Render doesn't re-fetch identical speech
+    final cacheKey = '$voice|${speed.toStringAsFixed(2)}|$trimmedText';
+    final cachedPath = _ttsCache[cacheKey];
+    if (cachedPath != null) {
+      final cachedFile = File(cachedPath);
+      if (await cachedFile.exists() && await cachedFile.length() > 500) {
+        return cachedPath;
+      }
+      _ttsCache.remove(cacheKey);
     }
 
     final tempDir = await getTemporaryDirectory();
     final timestamp = DateTime.now().millisecondsSinceEpoch;
     final outputFile = File('${tempDir.path}/tts_$timestamp.mp3');
+
+    // 0. Fish Audio AI Emotion TTS (`fish:default` or `fish:<reference_id>`)
+    if (voice.startsWith('fish:')) {
+      final passedToken = (fishApiKey ?? '').trim();
+      final token = passedToken.isNotEmpty ? passedToken : defaultFishToken;
+      if (token.isEmpty) {
+        throw Exception('Fish Audio API Token set nahi hai. Top Gear Icon (⚙️) me apna Fish_Audio_API_TOKEN dalein.');
+      }
+      String refId = voice.substring(5).trim();
+      if (refId == 'auto' || refId == 'default') {
+        refId = ''; // Use Fish Audio's clean default studio voice instantly without slow community search
+      }
+      final result = await _generateFishAudioTts(
+        text: trimmedText,
+        apiKey: token,
+        referenceId: refId,
+        speed: speed,
+        outputFile: outputFile,
+      );
+      _ttsCache[cacheKey] = result;
+      return result;
+    }
+
+    // Strip Fish Audio [emotion] tags cleanly for Edge/Google TTS
+    final cleanText = stripEmotionTags(trimmedText);
+    if (cleanText.isEmpty) {
+      throw Exception('TTS text cannot be empty.');
+    }
 
     // 1. If backend URL is provided, try backend REST endpoint (with retry on transient failure)
     if (backendUrl != null && backendUrl.isNotEmpty) {
@@ -64,7 +160,7 @@ class TtsService {
             uri,
             headers: {'Content-Type': 'application/json'},
             body: jsonEncode({
-              'text': text,
+              'text': cleanText,
               'voice': voice,
               'speed': speed,
             }),
@@ -93,8 +189,10 @@ class TtsService {
     if (voice == 'google-hi') {
       for (int attempt = 0; attempt < 3; attempt++) {
         try {
-          final rawPath = await _generateGoogleHindiTts(text, outputFile);
-          return await _applySpeedIfNeeded(rawPath, speed);
+          final rawPath = await _generateGoogleHindiTts(cleanText, outputFile);
+          final resPath = await _applySpeedIfNeeded(rawPath, speed);
+          _ttsCache[cacheKey] = resPath;
+          return resPath;
         } catch (e) {
           if (attempt == 2) rethrow;
           await Future.delayed(Duration(milliseconds: 500 * (attempt + 1)));
@@ -109,7 +207,7 @@ class TtsService {
     for (int attempt = 0; attempt < 3; attempt++) {
       try {
         final edgeAudio = await _generateEdgeTts(
-          text: text,
+          text: cleanText,
           voice: voice,
           rateStr: rateStr,
           outputFile: outputFile,
@@ -117,6 +215,7 @@ class TtsService {
         if (edgeAudio != null &&
             await File(edgeAudio).exists() &&
             await File(edgeAudio).length() > 500) {
+          _ttsCache[cacheKey] = edgeAudio;
           return edgeAudio;
         }
       } catch (e) {
@@ -130,6 +229,87 @@ class TtsService {
     throw Exception(
       'Voice generation failed for $voice (${speed.toStringAsFixed(2)}x) after 3 attempts. Please check internet connection and try again.',
     );
+  }
+
+  /// Synthesizes high-emotion voice via Fish Audio `/v1/tts` using the FREE tier
+  /// flagship model (`s3-pro-free`, fallback `s2.1-pro-free`) with chunk streaming
+  /// and generous 65s timeout so free-tier GPU queues do not fail mid-generation.
+  static Future<String> _generateFishAudioTts({
+    required String text,
+    required String apiKey,
+    required String referenceId,
+    required double speed,
+    required File outputFile,
+  }) async {
+    final uri = Uri.parse('https://api.fish.audio/v1/tts');
+    final modelsToTry = ['s3-pro-free', 's2.1-pro-free'];
+    String lastErr = '';
+    bool useProsody = true;
+
+    for (int attempt = 0; attempt < modelsToTry.length; attempt++) {
+      final modelHeader = modelsToTry[attempt];
+      final client = http.Client();
+      try {
+        final payload = <String, dynamic>{
+          'text': text,
+          'format': 'mp3',
+          'mp3_bitrate': 64,
+          'chunk_length': 200,
+        };
+        if (useProsody) {
+          payload['prosody'] = {
+            'speed': speed.clamp(0.5, 2.0),
+            'volume': 0.0,
+          };
+        }
+        if (referenceId.isNotEmpty) {
+          payload['reference_id'] = referenceId;
+        }
+
+        final req = http.Request('POST', uri)
+          ..headers['Authorization'] = 'Bearer $apiKey'
+          ..headers['Content-Type'] = 'application/json'
+          ..headers['model'] = modelHeader
+          ..body = jsonEncode(payload);
+
+        final streamed = await client.send(req).timeout(const Duration(seconds: 60));
+        if (streamed.statusCode == 200) {
+          final bytes = await streamed.stream.toBytes().timeout(const Duration(seconds: 75));
+          if (bytes.length > 500) {
+            await outputFile.writeAsBytes(bytes, flush: true);
+            return useProsody ? outputFile.path : await _applySpeedIfNeeded(outputFile.path, speed);
+          }
+          lastErr = 'Empty audio returned (${bytes.length} bytes)';
+        } else {
+          final errBody = await streamed.stream.bytesToString().timeout(const Duration(seconds: 10));
+          lastErr = 'HTTP ${streamed.statusCode}: $errBody';
+
+          // If free tier endpoint rejects prosody/chunk fields on 400/422, retry once immediately without prosody
+          if ((streamed.statusCode == 400 || streamed.statusCode == 422) && useProsody) {
+            useProsody = false;
+            client.close();
+            attempt--; // retry same model once cleanly without prosody
+            continue;
+          }
+
+          // Stop early on 401/402 (invalid token or free fair-use limit reached)
+          if (streamed.statusCode == 401 || streamed.statusCode == 402) {
+            break;
+          }
+        }
+      } on TimeoutException {
+        lastErr = 'Fish Audio free server busy (>60s timeout) — try shorter script or retry.';
+        break; // Do not stall another 60s on timeout
+      } catch (e) {
+        lastErr = '$e';
+      } finally {
+        client.close();
+      }
+      if (attempt < modelsToTry.length - 1) {
+        await Future.delayed(const Duration(milliseconds: 300));
+      }
+    }
+    throw Exception('Fish Audio TTS (s3-pro-free) failed: $lastErr');
   }
 
   /// Applies exact FFmpeg atempo speed adjustment (used for google-hi or non-SSML voices).
